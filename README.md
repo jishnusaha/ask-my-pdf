@@ -23,7 +23,7 @@ AskMyPDF uses a RAG (Retrieval-Augmented Generation) pipeline to extract, chunk,
 - Inline page citations — every answer cites the exact PDF pages it draws from, rendered as badges
 - Markdown-formatted answers (bold, lists, code) rendered server-side to safe HTML (`content_html`)
 - Query rewriting for accurate retrieval on follow-up questions
-- Cross-encoder reranking to filter and reorder chunks by true relevance
+- Hosted reranking (Voyage AI) to filter and reorder chunks by true relevance
 - Token budget management to handle long conversations safely
 - REST API — everything is exposed under `/chats/api/` (JSON, plus a Server-Sent Events stream for answers)
 - Voice mode (backend API) — speech-to-text for spoken questions (ElevenLabs, with OpenAI as fallback), document key terms as spelling hints, short spoken-style answers, and filler-word cleaning for search
@@ -58,7 +58,7 @@ User Question  (mode = "text" or "voice")
   → rewrite query using chat history        (resolves pronouns; voice mode always rewrites and also removes fillers)
   → embed rewritten query
   → similarity search → top 5 chunks        (pgvector cosine distance)
-  → rerank chunks by relevance              (cross-encoder; original question in text mode, cleaned query in voice mode)
+  → rerank chunks by relevance              (Voyage AI reranker; original question in text mode, cleaned query in voice mode)
   → trim chat history to fit token budget   (oldest messages dropped first)
   → build prompt with context + history     (voice mode: spoken-style prompt, no Markdown)
   → generate answer with inline [Page N] citations   (gpt-4.1-mini)
@@ -76,7 +76,7 @@ User Question  (mode = "text" or "voice")
 |---|---|
 | Backend | Django, Django REST Framework |
 | AI / LLM | LangChain, OpenAI (gpt-4.1-mini, text-embedding-3-small) |
-| Reranker | sentence-transformers (cross-encoder/ms-marco-MiniLM-L-6-v2) |
+| Reranker | Voyage AI rerank API (`voyageai` SDK; model set by `VOYAGE_RERANK_MODEL`, default `rerank-3-lite`) |
 | Speech-to-text | ElevenLabs Scribe v2 (`elevenlabs` SDK), OpenAI gpt-transcribe as fallback (`openai` SDK) |
 | Vector Store | pgvector (PostgreSQL) |
 | PDF Parsing | pypdf |
@@ -110,7 +110,8 @@ ask-my-pdf/
 │   │   │   ├── types.py            # Pydantic models: PageData, ChunkData, KeyTerms
 │   │   │   ├── key_terms.py        # key-term extraction + cleaning (speech-to-text hints)
 │   │   │   ├── query_rewriter.py   # query rewriting for retrieval (+ filler removal in voice mode)
-│   │   │   ├── reranker.py         # cross-encoder reranking + filtering
+│   │   │   ├── reranker.py         # Voyage AI reranking + filtering
+│   │   │   ├── reranker(ms-marco).py  # reference only: local cross-encoder, not imported
 │   │   │   ├── generate_response.py # prompt building + streaming LLM call
 │   │   │   ├── pipeline.py         # orchestrates the ask_stream() flow
 │   │   │   ├── parser.py           # PDF text extraction + answer/citation rendering
@@ -139,6 +140,7 @@ ask-my-pdf/
 - Python 3.13+
 - Docker (for PostgreSQL with pgvector)
 - OpenAI API key
+- Voyage AI API key for reranking (without it, answers still work but chunks are not reranked)
 - Optional, for voice input: an ElevenLabs API key (without it, speech-to-text uses OpenAI only)
 
 ### 1. Clone the repository
@@ -185,6 +187,7 @@ uv sync
 
 ```env
 OPENAI_API_KEY=sk-...
+VOYAGE_API_KEY=...
 SECRET_KEY=+dg...
 DEBUG=False
 POSTGRES_DB=app
@@ -197,6 +200,7 @@ CSRF_TRUSTED_ORIGINS=http://127.0.0.1:9001
 CORS_ALLOWED_ORIGINS=http://localhost:3000
 # optional — voice input (speech-to-text); leave empty to skip ElevenLabs
 ELEVENLABS_API_KEY=
+VOYAGE_RERANK_MODEL=rerank-3-lite
 ```
 
 ### 5. Run migrations
@@ -212,8 +216,6 @@ python manage.py runserver 9001
 ```
 
 Pass the port explicitly: plain `runserver` binds port 8000, but the frontend expects the API at `http://127.0.0.1:9001`.
-
-> **Note:** On first run, the reranker model (~80MB) will be automatically downloaded from HuggingFace and cached locally at `~/.cache/huggingface/hub/`. Subsequent starts load from cache instantly.
 
 The API is at `http://127.0.0.1:9001/chats/api/` (`ALLOWED_HOSTS` defaults to `127.0.0.1` only, so `localhost` is rejected unless you add it). For the UI, run the frontend with `NEXT_PUBLIC_API_URL=http://127.0.0.1:9001` and add its origin to `CORS_ALLOWED_ORIGINS`. The Django admin is at `/admin/` and needs a staff user (`python manage.py createsuperuser`).
 
@@ -251,12 +253,13 @@ The pipeline is organized as a clean package under `chats/services/rag/`, each f
 
 | File | Responsibility |
 |---|---|
-| `config.py` | Model name, token limits, rerank threshold, shared LLM instance |
+| `config.py` | Model name, token limits, rerank model / threshold / fallback count, shared LLM instance |
 | `prompts.py` | `ChatPromptTemplate`s for query rewriting and answer generation (each with a text and a voice version, built from shared pieces) and for key-term extraction |
 | `types.py` | Pydantic models `PageData`, `ChunkData`, `KeyTerms` |
 | `key_terms.py` | Extracts up to 40 key terms per PDF and cleans them so both speech-to-text providers accept them |
 | `query_rewriter.py` | Rewrites follow-up questions into standalone retrieval queries; in voice mode also removes filler words |
-| `reranker.py` | Cross-encoder scoring, reordering, and filtering of retrieved chunks |
+| `reranker.py` | Voyage AI scoring, reordering, and filtering of retrieved chunks; falls back to vector order if the API call fails |
+| `reranker(ms-marco).py` | Reference code only: a local cross-encoder reranker. Not imported; its `sentence-transformers` dependency is not installed |
 | `embedder.py` | Chunks (with SHA-256 hashing), embeds (skips pre-populated embeddings), and retrieves document chunks via pgvector |
 | `generate_response.py` | Builds prompt with token-aware history trimming, streams the LLM answer (`generate_response_stream`) |
 | `ingestor.py` | `ingest_chunks` atomically creates a new Chat + chunks; `reingest_chunks` replaces chunks on an existing Chat with embedding reuse |
@@ -271,7 +274,11 @@ In text mode the first question of a chat is not rewritten (there is no history 
 
 ### Reranking
 
-After retrieval, a cross-encoder model (`cross-encoder/ms-marco-MiniLM-L-6-v2`) scores each `(query, chunk)` pair together — unlike the bi-encoder embedder which encodes them separately. This produces more accurate relevance scores. Chunks below the relevance threshold (`RERANK_THRESHOLD = 3`) are filtered out entirely. If all chunks are filtered, the top-ranked chunk is kept as a fallback. In text mode the chunks are scored against the original question; in voice mode against the filler-free rewritten query, since fillers add noise to the scores. The model (~80MB) is loaded into memory once on Django startup and reused for all subsequent requests.
+After retrieval, the question and the retrieved chunks are sent to Voyage AI's hosted reranker (model from `VOYAGE_RERANK_MODEL`, default `rerank-3-lite`), which scores each `(query, chunk)` pair together — unlike the bi-encoder embedder which encodes them separately. This produces more accurate relevance scores. Chunks with a `relevance_score` below `RERANK_THRESHOLD = 0.5` are filtered out entirely. If all chunks are filtered, the top-ranked chunk is kept as a fallback. In text mode the chunks are scored against the original question; in voice mode against the filler-free rewritten query, since fillers add noise to the scores.
+
+If the Voyage call fails for any reason (missing or wrong `VOYAGE_API_KEY`, timeout, 5xx, rate limit), the error is logged and the question is answered with the first `RERANK_FALLBACK_K = 5` chunks in vector order. The question still gets an answer. The client uses a 10 s timeout and 2 attempts in total (one retry, only on rate limit / 503 / timeout), so a hanging Voyage API delays the first answer token by roughly 20 s before the fallback kicks in; the timeout applies to connecting and to each wait for data separately, so it is not a hard cap. The threshold is a starting point. The scores are logged at `DEBUG` level (`rerank scores: [...]`) for tuning, but the project has no `LOGGING` setting, so only warnings and errors are printed (the rerank-failure traceback is): add a `LOGGING` config that sets the `chats` logger to `DEBUG` to see the scores.
+
+Every question (or its rewritten form) and the text of its retrieved chunks are sent to Voyage AI, a third party — mention this in the privacy policy alongside OpenAI.
 
 ### Token Budget Guard
 
@@ -328,6 +335,7 @@ Voice is a layer around the same RAG pipeline, not a second pipeline. The backen
 | Variable | Description |
 |---|---|
 | `OPENAI_API_KEY` | Your OpenAI API key (read by the OpenAI SDKs, not by `settings.py`) |
+| `VOYAGE_API_KEY` | Voyage AI key for reranking (read by the `voyageai` SDK when the server starts, not by `settings.py`). If it is missing, the server still starts, every rerank call fails and is logged, and answers use vector order |
 | `SECRET_KEY` | Django secret key (required) |
 | `DEBUG` | Optional, default `False` |
 | `POSTGRES_DB` | PostgreSQL database name |
@@ -339,6 +347,7 @@ Voice is a layer around the same RAG pipeline, not a second pipeline. The backen
 | `CSRF_TRUSTED_ORIGINS` | Optional, default `http://127.0.0.1:9001`. Only used by the admin login when it is reached through a different origin (e.g. an HTTPS proxy); the API does not check CSRF |
 | `CORS_ALLOWED_ORIGINS` | Optional, comma-separated origins allowed to call the API from a browser (e.g. the Next.js frontend at `http://localhost:3000`); default none |
 | `ELEVENLABS_API_KEY` | Optional. ElevenLabs key for voice input; empty means speech-to-text goes straight to OpenAI |
+| `VOYAGE_RERANK_MODEL` | Optional. Voyage reranker model, e.g. `rerank-3-lite` or `rerank-3`; missing or empty means `rerank-3-lite`. Lets local and prod use different models |
 
 
 ---

@@ -29,7 +29,7 @@ def ask_stream(
     retrieved_chunks = retrieve_chunks(chat_id, rewritten_query)
 
     # voice: score against the filler-free query too (fillers add noise to the
-    # cross-encoder); text: unchanged, scored against the original question.
+    # reranker scores); text: unchanged, scored against the original question.
     # Answer generation and saving always use the original question.
     rerank_query = rewritten_query if mode == ChatMessage.Mode.VOICE else original_query
     reranked_chunks = rerank_chunks(rerank_query, retrieved_chunks)

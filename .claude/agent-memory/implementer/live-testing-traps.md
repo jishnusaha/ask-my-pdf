@@ -9,4 +9,4 @@ metadata:
 - Bash reads of `.env` (even `grep` for the port) are denied by the permission system. Get the DB port/name from `django.conf.settings.DATABASES['default']` in `manage.py shell` instead (dev DB = port 9002, db `app`). Never print the OpenAI key.
 - `ChatMessage` ids keep incrementing after deletes (empty table still had ids ~109), so "max id" can be `None` while new rows get large ids; clean up by the explicit id list you observed in the `done` event.
 - `uv run ruff check .` exits 1 because of the one pre-existing F401 in `chats/tests.py` (`TestCase`); that is expected, check the finding list, not the exit code.
-- Server start takes ~14 s (cross-encoder load); poll `GET /chats/api/` until 200 rather than sleeping a fixed time. Run with `--noreload` on a spare port (9011) and `pkill -f 'manage.py runserver 9011'` afterwards.
+- Server start takes ~1 s; still poll `GET /chats/api/` until 200 rather than sleeping a fixed time. Run with `--noreload` on a spare port (9011) and `pkill -f 'manage.py runserver 9011'` afterwards.

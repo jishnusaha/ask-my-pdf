@@ -187,3 +187,27 @@ maintained (text-only, no voice mode, no `mode` in requests).
   frontend repo.
 - Moving the API off the `/chats/api/` prefix as part of this cleanup. That
   would break the frontend's `baseUrl` paths.
+
+## 2026-11-05 — Reranking is the hosted Voyage AI API, the model comes from the environment, and it fails open
+
+`reranker.py` calls `voyageai.Client(max_retries=2, timeout=10).rerank(...)`.
+The model is `settings.VOYAGE_RERANK_MODEL`, which defaults to `rerank-3-lite`
+when the variable is missing or empty, so local and prod can differ. On any
+exception it logs the traceback and answers from the first
+`RERANK_FALLBACK_K = 5` chunks in vector order. The local cross-encoder stays
+only as reference code in `reranker(ms-marco).py`, which nothing imports. Its
+`sentence-transformers` dependency, which pulled in torch, is removed.
+
+**Why:** the user chose a hosted reranker (`448cea8`). Dropping torch cut
+server start from about 14 s to about 1 s. Failing open is deliberate:
+reranking is a quality step, not a gate, so a Voyage outage or a missing key
+must not turn every question into an SSE `error` event.
+
+**Rules out:**
+- Keeping the cross-encoder as an in-process fallback. It would bring torch
+  back for an outage path; the fallback is vector order. Running the reference
+  file means reinstalling `sentence-transformers` first.
+- Hardcoding the model name in `config.py`.
+- Comparing `RERANK_THRESHOLD` with the old value `3`. Voyage's scores are on a
+  different scale (the old threshold was a cross-encoder logit), and `0.5` is
+  untuned.

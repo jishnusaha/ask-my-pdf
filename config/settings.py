@@ -45,6 +45,10 @@ CORS_ALLOWED_ORIGINS = env.list("CORS_ALLOWED_ORIGINS", default=[])
 # so the server still starts without it.
 ELEVENLABS_API_KEY = env("ELEVENLABS_API_KEY", default="")
 
+# Reranker model (Voyage AI), so local and prod can use different models.
+# Missing or empty falls back to rerank-3-lite.
+VOYAGE_RERANK_MODEL = env("VOYAGE_RERANK_MODEL", default="") or "rerank-3-lite"
+
 
 # Application definition
 

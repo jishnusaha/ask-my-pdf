@@ -1,24 +1,48 @@
-from sentence_transformers import CrossEncoder
+import logging
+
+import voyageai
 
 from chats.models import DocumentChunk
 
-from .config import RERANK_THRESHOLD
+from .config import RERANK_FALLBACK_K, RERANK_MODEL, RERANK_THRESHOLD
 
-# model is loaded into memory once when this module is first imported
-# subsequent calls reuse the same instance — no reloading
-model = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+logger = logging.getLogger(__name__)
+
+
+# reads VOYAGE_API_KEY from the environment
+# timeout so a slow API call can't hang the chat request
+# max_retries is the total number of attempts (tenacity stop_after_attempt),
+# so 2 = one retry, only on rate limit / 503 / timeout
+client = voyageai.Client(max_retries=2, timeout=10)
 
 
 def rerank_chunks(query: str, chunks: list[DocumentChunk]) -> list[DocumentChunk]:
     if not chunks:
         return []
-    pairs = [(query, chunk.content) for chunk in chunks]
-    scores = model.predict(pairs)
-    scored_chunks = sorted(zip(scores, chunks), reverse=True)
+
+    try:
+        result = client.rerank(
+            query,
+            [chunk.content for chunk in chunks],
+            model=RERANK_MODEL,
+        )
+    except Exception:
+        # API down, timeout, bad key, etc. -> answer without reranking
+        logger.exception("Voyage rerank failed, using vector order")
+        return chunks[:RERANK_FALLBACK_K]
+
+    # helpful while tuning RERANK_THRESHOLD; remove later if noisy
+    logger.debug(
+        "rerank scores: %s",
+        [round(r.relevance_score, 3) for r in result.results],
+    )
+
+    # results come back sorted by relevance_score, highest first
+    # r.index points back to the position in the original chunks list
     filtered_chunks = [
-        chunk for score, chunk in scored_chunks if score >= RERANK_THRESHOLD
+        chunks[r.index] for r in result.results if r.relevance_score >= RERANK_THRESHOLD
     ]
     if not filtered_chunks:
         # if no chunks meet the threshold, return the top chunk
-        return [scored_chunks[0][1]]
+        return [chunks[result.results[0].index]]
     return filtered_chunks
