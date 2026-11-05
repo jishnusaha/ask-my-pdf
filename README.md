@@ -1,6 +1,8 @@
 # AskMyPDF
 
-AI-powered PDF chat application built with Django and LangChain. Upload any PDF and instantly start a conversation with it.
+Backend for an AI-powered PDF chat application, built with Django, Django REST Framework and LangChain. Upload any PDF and instantly start a conversation with it.
+
+This repository is the REST API. The user interface is the separate Next.js app `ask-my-pdf-frontend`.
 
 AskMyPDF uses a RAG (Retrieval-Augmented Generation) pipeline to extract, chunk, and embed your document into a vector database, then retrieves the most relevant context to answer your questions accurately — grounded strictly in the content of your PDF.
 
@@ -14,18 +16,17 @@ AskMyPDF uses a RAG (Retrieval-Augmented Generation) pipeline to extract, chunk,
 ## Features
 
 - Upload a PDF and process it in one step
-- Chat with your PDF using natural language — answers stream in token-by-token as they are generated (Server-Sent Events), no page reloads
-- Interactive UI throughout — loading indicators on upload, animated "thinking" indicator until the first words of the answer arrive, inline status for re-upload
+- Chat with your PDF using natural language — answers stream in token-by-token as they are generated (Server-Sent Events)
 - Resume previous chats — full conversation history preserved
 - Re-upload an updated PDF to an existing chat — unchanged chunks are detected by content hash and reused, avoiding redundant embedding API calls
 - Answers grounded strictly in PDF content, no hallucination
 - Inline page citations — every answer cites the exact PDF pages it draws from, rendered as badges
-- Markdown-formatted answers (bold, lists, code) rendered cleanly in the chat UI
+- Markdown-formatted answers (bold, lists, code) rendered server-side to safe HTML (`content_html`)
 - Query rewriting for accurate retrieval on follow-up questions
 - Cross-encoder reranking to filter and reorder chunks by true relevance
 - Token budget management to handle long conversations safely
-- REST API layer — all mutations exposed under `/chats/api/` (JSON, plus a Server-Sent Events stream for answers)
-- Voice mode (backend API) — speech-to-text for spoken questions (ElevenLabs, with OpenAI as fallback), document key terms as spelling hints, short spoken-style answers, and filler-word cleaning for search. The voice UI lives in the separate Next.js frontend (`ask-my-pdf-frontend`); the Django templates here are text-only
+- REST API — everything is exposed under `/chats/api/` (JSON, plus a Server-Sent Events stream for answers)
+- Voice mode (backend API) — speech-to-text for spoken questions (ElevenLabs, with OpenAI as fallback), document key terms as spelling hints, short spoken-style answers, and filler-word cleaning for search
 
 ---
 
@@ -61,10 +62,10 @@ User Question  (mode = "text" or "voice")
   → trim chat history to fit token budget   (oldest messages dropped first)
   → build prompt with context + history     (voice mode: spoken-style prompt, no Markdown)
   → generate answer with inline [Page N] citations   (gpt-4.1-mini)
-  → stream answer tokens to the browser     (Server-Sent Events; /messages/stream/)
+  → stream answer tokens to the client      (Server-Sent Events; /messages/stream/)
   → save to chat history                    (once the answer is complete; original question, with its mode)
-  → render markdown + citation badges for display     (parser.render_answer — sent in the final SSE event;
-                                                        template filter for saved history)
+  → render markdown + citation badges as HTML         (parser.render_answer — content_html in the final
+                                                        SSE event and in GET /messages/)
 ```
 
 ---
@@ -79,7 +80,6 @@ User Question  (mode = "text" or "voice")
 | Speech-to-text | ElevenLabs Scribe v2 (`elevenlabs` SDK), OpenAI gpt-transcribe as fallback (`openai` SDK) |
 | Vector Store | pgvector (PostgreSQL) |
 | PDF Parsing | pypdf |
-| Frontend | Django Templates, vanilla CSS (text chat); a separate Next.js app (`ask-my-pdf-frontend`) uses the same API and adds the voice UI |
 | Package Manager | uv |
 
 ---
@@ -95,8 +95,8 @@ ask-my-pdf/
 │   └── asgi.py               # Django default; not used (see Streaming Answers)
 ├── chats/                    # main app
 │   ├── models.py             # Chat, DocumentChunk, ChatMessage
-│   ├── views.py              # template views (GET only — render pages)
-│   ├── urls.py
+│   ├── admin.py              # registers the three models in /admin/
+│   ├── urls.py               # mounts api/ → /chats/api/
 │   ├── api/                  # DRF API layer
 │   │   ├── __init__.py
 │   │   ├── serializers.py    # ChatSerializer, ChatMessageSerializer, ChatCreateSerializer, TranscribeSerializer, etc.
@@ -119,13 +119,6 @@ ask-my-pdf/
 │   │   └── voice/
 │   │       ├── __init__.py
 │   │       └── transcriber.py      # transcribe(): ElevenLabs, OpenAI fallback
-│   ├── templatetags/
-│   │   └── chat_extras.py      # render_answer filter (markdown + citation badges)
-│   └── templates/
-│       └── chats/
-│           ├── base.html
-│           ├── upload.html
-│           └── chat.html
 ├── docs/
 │   ├── changelogs/           # one file per working session
 │   ├── decisions/
@@ -218,11 +211,11 @@ python manage.py migrate
 python manage.py runserver 9001
 ```
 
-Pass the port explicitly: plain `runserver` binds port 8000, which does not match the default `CSRF_TRUSTED_ORIGINS` (`http://127.0.0.1:9001`).
+Pass the port explicitly: plain `runserver` binds port 8000, but the frontend expects the API at `http://127.0.0.1:9001`.
 
 > **Note:** On first run, the reranker model (~80MB) will be automatically downloaded from HuggingFace and cached locally at `~/.cache/huggingface/hub/`. Subsequent starts load from cache instantly.
 
-Visit `http://127.0.0.1:9001/chats/` (`ALLOWED_HOSTS` defaults to `127.0.0.1` only, so `localhost` is rejected unless you add it).
+The API is at `http://127.0.0.1:9001/chats/api/` (`ALLOWED_HOSTS` defaults to `127.0.0.1` only, so `localhost` is rejected unless you add it). For the UI, run the frontend with `NEXT_PUBLIC_API_URL=http://127.0.0.1:9001` and add its origin to `CORS_ALLOWED_ORIGINS`. The Django admin is at `/admin/` and needs a staff user (`python manage.py createsuperuser`).
 
 ---
 
@@ -267,7 +260,7 @@ The pipeline is organized as a clean package under `chats/services/rag/`, each f
 | `embedder.py` | Chunks (with SHA-256 hashing), embeds (skips pre-populated embeddings), and retrieves document chunks via pgvector |
 | `generate_response.py` | Builds prompt with token-aware history trimming, streams the LLM answer (`generate_response_stream`) |
 | `ingestor.py` | `ingest_chunks` atomically creates a new Chat + chunks; `reingest_chunks` replaces chunks on an existing Chat with embedding reuse |
-| `parser.py` | Extracts text from PDF page by page (pypdf); renders answers (markdown + `[Page N]` citations) into safe HTML for display |
+| `parser.py` | Extracts text from PDF page by page (pypdf); renders answers (markdown + `[Page N]` citations) into safe HTML (`content_html`) |
 | `pipeline.py` | Orchestrates `ask_stream()`: rewrite → retrieve → rerank → stream the answer piece by piece → save once complete (both rows with the turn's `mode`) |
 
 ### Query Rewriting
@@ -286,7 +279,7 @@ Before calling the LLM, the pipeline counts the tokens of the system prompt (whi
 
 ### Streaming Answers
 
-The chat page calls `POST /chats/api/<pk>/messages/stream/` with `{"question": "...", "mode": "text"}` (`mode` is optional, default `"text"`; `"voice"` selects the spoken-style answer prompt and filler cleaning). It returns a `text/event-stream` response instead of one JSON body. Rewrite, retrieval and reranking run first; then each fragment the LLM produces is sent immediately as a Server-Sent Event:
+A client asks with `POST /chats/api/<pk>/messages/stream/` with `{"question": "...", "mode": "text"}` (`mode` is optional, default `"text"`; `"voice"` selects the spoken-style answer prompt and filler cleaning). It returns a `text/event-stream` response instead of one JSON body. Rewrite, retrieval and reranking run first; then each fragment the LLM produces is sent immediately as a Server-Sent Event:
 
 ```
 event: token
@@ -296,12 +289,12 @@ event: done
 data: [{...user message...}, {...assistant message, with content_html...}]
 ```
 
-- **`token`** events carry raw text; the page shows it as plain text while it arrives.
-- **`done`** carries the two saved messages (same shape as `GET /messages/` results: `id`, `role`, `mode`, `content`, `content_html`, `created_at`); the page swaps the raw text for the server-rendered `content_html`, so citation badges look identical to saved history.
+- **`token`** events carry raw text, to be shown as plain text while it arrives.
+- **`done`** carries the two saved messages (same shape as `GET /messages/` results: `id`, `role`, `mode`, `content`, `content_html`, `created_at`); a client swaps the raw text for the server-rendered `content_html`, so citation badges look identical to saved history.
 - **`error`** replaces `done` if generation fails, with a generic message.
-- Messages are saved only once the answer is complete. If the browser disconnects mid-answer, nothing is saved.
+- Messages are saved only once the answer is complete. If the client disconnects mid-answer, nothing is saved.
 - Invalid questions or an invalid `mode` (400) and unknown chats (404) are rejected as normal JSON errors before the stream starts.
-- The browser uses `fetch()` + `response.body.getReader()` rather than `EventSource`, because `EventSource` cannot send a POST body.
+- Read it with `fetch()` + `response.body.getReader()` rather than `EventSource`, because `EventSource` cannot send a POST body.
 
 Streaming is the only way to ask a question. `/chats/api/<pk>/messages/` only lists messages (`GET`); a `POST` there returns 405.
 
@@ -309,7 +302,7 @@ Streaming is the only way to ask a question. `/chats/api/<pk>/messages/` only li
 
 ### Source Citations
 
-Each retrieved chunk is injected into the prompt with a `[Page N]` marker, and the answer-generation prompt instructs the model to cite the source page inline (e.g. `Revenue grew 12% [Page 4].`) after any statement drawn from the context — only for pages that actually appear in the retrieved chunks, and never on a "not found" answer. The raw answer (markdown + `[Page N]`) is saved as-is in `ChatMessage.content`, then `parser.render_answer()` — exposed to templates via the `render_answer` filter — converts it to safe, escaped HTML, rendering the markdown and turning each `[Page N]` into a styled citation badge in the chat UI. The same function produces `content_html` in API responses, which the chat page swaps in when a streamed answer finishes.
+Each retrieved chunk is injected into the prompt with a `[Page N]` marker, and the answer-generation prompt instructs the model to cite the source page inline (e.g. `Revenue grew 12% [Page 4].`) after any statement drawn from the context — only for pages that actually appear in the retrieved chunks, and never on a "not found" answer. The raw answer (markdown + `[Page N]`) is saved as-is in `ChatMessage.content`, then `parser.render_answer()` converts it to safe, escaped HTML, rendering the markdown and turning each `[Page N]` into a citation badge (`<span class="citation">`). That HTML is the `content_html` field of assistant messages in API responses (`GET /messages/` and the `done` event); the frontend styles the badges.
 
 ### Voice Mode (backend)
 
@@ -343,7 +336,7 @@ Voice is a layer around the same RAG pipeline, not a second pipeline. The backen
 | `POSTGRES_HOST` | PostgreSQL host (e.g. `localhost`) |
 | `POSTGRES_PORT` | Host port for PostgreSQL (e.g. `9002`; Docker maps it to the container's `5432`) |
 | `ALLOWED_HOSTS` | Comma-separated list of allowed hosts (e.g. `localhost,127.0.0.1`) |
-| `CSRF_TRUSTED_ORIGINS` | Trusted origins for CSRF (e.g. `http://localhost:9001`) |
+| `CSRF_TRUSTED_ORIGINS` | Optional, default `http://127.0.0.1:9001`. Only used by the admin login when it is reached through a different origin (e.g. an HTTPS proxy); the API does not check CSRF |
 | `CORS_ALLOWED_ORIGINS` | Optional, comma-separated origins allowed to call the API from a browser (e.g. the Next.js frontend at `http://localhost:3000`); default none |
 | `ELEVENLABS_API_KEY` | Optional. ElevenLabs key for voice input; empty means speech-to-text goes straight to OpenAI |
 
@@ -367,9 +360,9 @@ Start --> |Resume Previous Chat| A1
 Start --> |Re-upload PDF| R1[Submit Updated PDF]
 R1 --> R26[Extract PDF Text]
 R26 --> R2[Create Chunks + Compute Hashes]
-R2 --> R3[Match existing emmeding with hash to reuse]
-R3 --> |Hash found with embeding| R4[Reuse Stored Embedding]
-R3 --> |Hash not found with embeding| R5[Embed Chunk]
+R2 --> R3[Match existing embedding by hash]
+R3 --> |Hash found with embedding| R4[Reuse Stored Embedding]
+R3 --> |Hash not found| R5[Embed Chunk]
 R4 & R5 --> R6[Atomically Replace Chunks]
 R6 --> R7[Re-extract Key Terms]
 R7 --> A1
@@ -397,14 +390,14 @@ J1 --> K1[Send Saved Messages - SSE done event]
 
 ## API Endpoints
 
-All mutation operations are exposed as a REST API under `/chats/api/`. The template views at `/chats/<pk>/` remain for page rendering; the frontend calls the API via `fetch()`.
+All endpoints are under `/chats/api/`. The API is unauthenticated (no auth, no CSRF check, no rate limit).
 
 | Method | URL | Description |
 |---|---|---|
 | `GET` | `/chats/api/` | List all chats |
 | `POST` | `/chats/api/` | Upload a PDF and create a new chat |
 | `GET` | `/chats/api/<pk>/messages/` | List all messages for a chat |
-| `POST` | `/chats/api/<pk>/messages/stream/` | Send a question (`question`, optional `mode`: `"text"` or `"voice"`) — streams the answer as Server-Sent Events (`token` …, then `done` with `[user, assistant]`, or `error`). The only way to ask; used by the chat page. |
+| `POST` | `/chats/api/<pk>/messages/stream/` | Send a question (`question`, optional `mode`: `"text"` or `"voice"`) — streams the answer as Server-Sent Events (`token` …, then `done` with `[user, assistant]`, or `error`). The only way to ask. |
 | `POST` | `/chats/api/<pk>/reupload/` | Replace the PDF for an existing chat |
 | `GET` | `/chats/api/<pk>/chunks/` | List stored chunks (paginated, `limit`/`offset`) |
 | `POST` | `/chats/api/<pk>/transcribe/` | Speech-to-text for one recorded question (multipart `audio`); returns `{"text": "..."}`, or 503 if every provider fails |
@@ -417,9 +410,9 @@ All three `GET` list endpoints are paginated (`limit`/`offset`, 20 per page by d
 
 - [x] Source citation with page numbers
 - [x] Re-upload updated PDF with content-hash deduplication
-- [x] Interactive UI with REST API (no full-page reloads)
+- [x] REST API for every operation
 - [x] Streaming responses (Server-Sent Events)
-- [x] Voice mode — backend API (speech-to-text with fallback, key-term hints, spoken-style answers); UI in the Next.js frontend
+- [x] Voice mode (speech-to-text with fallback, key-term hints, spoken-style answers)
 - [ ] Multi-PDF support per chat
 - [ ] User authentication
 - [ ] Export chat history

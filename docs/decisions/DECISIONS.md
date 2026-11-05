@@ -164,3 +164,26 @@ the 2026-11-04 fail-fast entry for ElevenLabs.
 **Rules out:**
 - Detecting quota from the HTTP status code (401 also means a wrong key).
 - Pausing ElevenLabs on errors other than quota.
+
+## 2026-11-05 — This repo is backend-only; the Django template UI is removed (supersedes the 2026-09-07 entry)
+
+`chats/views.py`, `chats/templates/` and `chats/templatetags/` are deleted.
+`/chats/` and `/chats/<pk>/` now return 404. `chats/urls.py` keeps only
+`path("api/", include("chats.api.urls"))`, so every API URL is unchanged.
+The UI is `ask-my-pdf-frontend` (Next.js), which calls only `/chats/api/...`.
+
+**Why:** the frontend repo ported the templates in 2026-10 and has been the
+only UI in use since. The template pages were a second UI that nobody
+maintained (text-only, no voice mode, no `mode` in requests).
+
+**Kept deliberately:**
+- The `TEMPLATES` setting and `STATIC_URL`: the admin and DRF's browsable API
+  render with them.
+- `parser.render_answer`: it produces `content_html`. The 2026-11-02 streaming
+  entry still applies, with the Next.js client in place of `chat.html`.
+
+**Rules out:**
+- Adding page views or templates back to this repo. UI work belongs in the
+  frontend repo.
+- Moving the API off the `/chats/api/` prefix as part of this cleanup. That
+  would break the frontend's `baseUrl` paths.

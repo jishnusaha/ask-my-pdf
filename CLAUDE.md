@@ -14,10 +14,8 @@ uv sync
 # Run database migrations
 python manage.py migrate
 
-# Start the development server.
-# `runserver` alone binds 127.0.0.1:8000, which does NOT match the default
-# CSRF_TRUSTED_ORIGINS (http://127.0.0.1:9001) — pass the port explicitly.
-# The VS Code "Django" launch config already passes 9001.
+# Start the development server on 9001, where the frontend expects the API
+# (plain `runserver` binds 8000). The VS Code "Django" launch config passes 9001.
 python manage.py runserver 9001
 
 # Lint with ruff
@@ -33,12 +31,11 @@ cross-encoder into memory before the command runs. Expect a few seconds of
 startup on even `manage.py check`.
 
 `uv run ruff check .` currently reports 1 pre-existing `F401` error: the unused
-`TestCase` import in the untouched Django stub `chats/tests.py`. It is not a
-regression from recent work.
+`TestCase` import in the untouched Django stub `chats/tests.py`.
 
 ## Architecture
 
-Django monolith with a RAG pipeline implemented as a service layer, plus a speech-to-text service (`chats/services/voice/`) for voice mode. Template views (GET only) render pages; all mutations are handled by a DRF API layer under `chats/api/`. A separate Next.js app (`ask-my-pdf-frontend`, its own repo) uses the same API and is the only voice UI; the templates here are text-only. Voice-mode plan: `docs/plan/voice-mood/` (backend steps B1–B8 are built; see its Progress list).
+Backend-only Django project: a DRF API under `chats/api/` over a RAG pipeline implemented as a service layer, plus a speech-to-text service (`chats/services/voice/`) for voice mode. The UI is the separate Next.js app `ask-my-pdf-frontend` (its own repo, checked out at `../ask-my-pdf-frontend`). Voice-mode plan: `docs/plan/voice-mood/` (backend steps B1–B8 are built; see its Progress list).
 
 **Data flow — PDF ingestion (API):**
 `ChatListCreateAPIView.create` → `serializer.save()` → **`ChatCreateSerializer.create`** does the real work: `parser.extract_text_by_page` → `embedder.chunk_pages` (also computes the SHA-256 `content_hash`) → `embedder.embed_chunks` → `key_terms.extract_key_terms(title, first 3 pages)` (one more LLM call, outside the transaction; `[]` on any failure, never fails the upload) → `ingestor.ingest_chunks(title, chunks, key_terms)` (atomic DB write). The view itself only re-serializes the result with `ChatSerializer` and returns 201.
@@ -60,7 +57,7 @@ Each file has exactly one responsibility:
 | File | Responsibility |
 |---|---|
 | `config.py` | `MODEL_NAME` (`gpt-4.1-mini`), `TOKEN_LIMIT`, `TOKEN_BUFFER`, `RERANK_THRESHOLD`, the single shared `llm` instance (`ChatOpenAI`, `temperature=0.2`) |
-| `prompts.py` | The five `ChatPromptTemplate`s: `query_rewriter_prompt`, `voice_query_rewriter_prompt` (also removes fillers, even from a standalone question), `answer_generation_prompt` (text mode, Markdown), `voice_answer_generation_prompt` (voice mode: short spoken sentences, no Markdown) and `key_terms_prompt`, plus an unused `SYSTEM_PROMPT` string. The two answer prompts are built from shared string pieces (`_ANSWER_INTRO`, `_CITATION_RULES_AND_CONTEXT`) and differ only in their formatting rules, so the citation rules cannot drift apart. The two rewrite prompts likewise share `_REWRITE_INTRO_AND_RULES` and `_REWRITE_HUMAN` and differ only in their last rules. Two lines of `_REWRITE_INTRO_AND_RULES` end in a trailing space kept from the original text prompt, so text mode renders byte-for-byte as before — an editor that strips trailing whitespace will change it |
+| `prompts.py` | The five `ChatPromptTemplate`s: `query_rewriter_prompt`, `voice_query_rewriter_prompt` (also removes fillers, even from a standalone question), `answer_generation_prompt` (text mode, Markdown), `voice_answer_generation_prompt` (voice mode: short spoken sentences, no Markdown) and `key_terms_prompt`, plus an unused `SYSTEM_PROMPT` string. The two answer prompts are built from shared string pieces (`_ANSWER_INTRO`, `_CITATION_RULES_AND_CONTEXT`) and differ only in their formatting rules, so the citation rules cannot drift apart. The two rewrite prompts likewise share `_REWRITE_INTRO_AND_RULES` and `_REWRITE_HUMAN` and differ only in their last rules. Two lines of `_REWRITE_INTRO_AND_RULES` end in a deliberate trailing space — an editor that strips trailing whitespace changes the text-mode prompt |
 | `types.py` | Pydantic `BaseModel`s `PageData`, `ChunkData` and `KeyTerms` (all strict `extra="forbid"`); `ChunkData` also carries `content_hash` and an optional `embedding`; `KeyTerms` (`terms: list[str]`) is the structured-output schema for key term extraction |
 | `key_terms.py` | `extract_key_terms(title, texts)`: one `llm.with_structured_output(KeyTerms)` call on the title + first pages (cut to 8,000 chars), then cleans every term for both speech-to-text providers (whitespace collapsed, none of `< > { } [ ] \`, ≤ 5 words, ≤ 50 chars, case-insensitive dedupe, max 40). Never raises: logs and returns `[]` |
 | `parser.py` | PDF text extraction via `pypdf`; `render_answer()` converts raw markdown + `[Page N]` markers to safe HTML |
@@ -96,7 +93,7 @@ Each request logs `STT provider: elevenlabs` or `STT provider: openai`.
 - The `CrossEncoder` model and `OpenAIEmbeddings` / `splitter` instances are initialized once at module import time — they are singletons per Django worker process. The reranker model (~80MB) downloads from HuggingFace on first run and caches at `~/.cache/huggingface/hub/`.
 - **One LLM instance serves every call.** `query_rewriter.py`, `generate_response.py` and `key_terms.py` all import the same `llm` from `config.py`; there is no separate cheaper model for rewriting or key terms. Any change to `config.llm` affects all of them.
 - `TOKEN_BUFFER` does double duty: it is both the reserve subtracted from the history budget *and* the `max_tokens` output cap on the `llm` instance. Changing it changes both behaviors.
-- `ChatMessage.content` stores raw markdown + `[Page N]` citation markers. It is rendered to HTML in **two** places: the `render_answer` template filter (`chats/templatetags/chat_extras.py`) for server-rendered history, and `ChatMessageSerializer.content_html` for API responses — the SSE `done` event (which `chat.html` swaps in when an answer finishes streaming) and `GET /messages/`. Both call `parser.render_answer`; `content_html` is `null` for user messages.
+- `ChatMessage.content` stores raw markdown + `[Page N]` citation markers. `ChatMessageSerializer.content_html` renders it with `parser.render_answer`, for both the SSE `done` event and `GET /messages/`; `content_html` is `null` for user messages. The frontend shows the raw streamed text, then swaps in `content_html` on `done`, so there is one renderer.
 - `DocumentChunk.embedding` is a 1536-dim `VectorField` (pgvector). Vector similarity search uses `CosineDistance` from `pgvector.django`.
 - Token budget: `TOKEN_LIMIT (128000) - TOKEN_BUFFER (2000) - system_prompt_tokens - query_tokens = history budget`. If budget is exceeded, oldest messages are dropped.
 - **The uploaded PDF is never persisted.** It is parsed in memory and discarded; only the extracted chunks live in the DB. `MEDIA_URL` / `MEDIA_ROOT` are configured in settings but unused. Re-upload therefore requires the user to supply the file again, and there is nothing to serve back for download.
@@ -111,38 +108,31 @@ Migrations: `0001_initial` (extension + all three models), `0002_add_content_has
 
 ### URL structure
 
-There is **no route at `/`** — it returns 404. The entry point is `/chats/`. `/admin/` is mounted and `chats/admin.py` registers `Chat`, `ChatMessage` and `DocumentChunk` with the default `ModelAdmin` (no customization). Logging in needs a staff user (`python manage.py createsuperuser`); the admin is the only part of the app behind authentication.
+Only two prefixes are routed: `/admin/` and `/chats/api/` (`config/urls.py` mounts `chats.urls`, which includes `chats.api.urls` at `api/`). Everything else, including `/` and `/chats/`, returns 404. `chats/admin.py` registers `Chat`, `ChatMessage` and `DocumentChunk` with the default `ModelAdmin` (no customization). Logging in needs a staff user (`python manage.py createsuperuser`); the admin is the only part of the app behind authentication.
 
-**Template views** (GET only — render pages):
-
-| URL | Name | View | Purpose |
-|---|---|---|---|
-| `/chats/` | `chat_list` | `ChatListView` | List chats / upload page |
-| `/chats/<pk>/` | `chat_detail` | `ChatDetailView` | Chat UI |
-
-**DRF API** (all mutations, under `/chats/api/`):
+**DRF API** (under `/chats/api/`):
 
 | Method | URL | View | Purpose |
 |---|---|---|---|
 | `GET` | `/chats/api/` | `ChatListCreateAPIView` | List all chats |
 | `POST` | `/chats/api/` | `ChatListCreateAPIView` | Upload PDF + create chat (`pdf` file, optional `title`) |
 | `GET` | `/chats/api/<pk>/messages/` | `MessageListAPIView` | List messages for a chat (`POST` here returns 405) |
-| `POST` | `/chats/api/<pk>/messages/stream/` | `MessageStreamAPIView` | Send a question (`question`, optional `mode`: `"text"` / `"voice"`); streams the answer as Server-Sent Events (see below). The only way to ask; used by the chat page. |
+| `POST` | `/chats/api/<pk>/messages/stream/` | `MessageStreamAPIView` | Send a question (`question`, optional `mode`: `"text"` / `"voice"`); streams the answer as Server-Sent Events (see below). The only way to ask. |
 | `POST` | `/chats/api/<pk>/reupload/` | `ChatReuploadAPIView` | Replace PDF for an existing chat (`pdf` file) |
 | `GET` | `/chats/api/<pk>/chunks/` | `ChunkListAPIView` | List stored chunks |
 | `POST` | `/chats/api/<pk>/transcribe/` | `TranscribeAPIView` | Speech-to-text for one recorded question (multipart `audio`); returns `{"text": "..."}` (see below) |
 
 ### API behavior worth knowing
 
-- **All three GET list endpoints are paginated**, not just chunks. `DEFAULT_PAGINATION_CLASS = LimitOffsetPagination` with `PAGE_SIZE = 20` is global, so `/chats/api/`, `/chats/api/<pk>/messages/` and `/chats/api/<pk>/chunks/` all return `{"count", "next", "previous", "results"}` and all accept `limit`/`offset`. No client in this repo calls these GETs — the sidebar and chat history are server-rendered by the template views — but the separate Next.js frontend reads chat history through `GET /messages/` (per the voice-mode frontend plan). Its cross-origin calls are what `django-cors-headers` (`CorsMiddleware`, first in `MIDDLEWARE`) and `CORS_ALLOWED_ORIGINS` allow; both were added in `018a895`.
-- **The API is unauthenticated and effectively CSRF-exempt.** `DEFAULT_AUTHENTICATION_CLASSES` and `DEFAULT_PERMISSION_CLASSES` are both `[]`, so DRF never runs `SessionAuthentication.enforce_csrf`. POSTs without a CSRF token reach the view and are processed. This is why the templates' `fetch()` calls send no token. Anyone who can reach the server can read every chat and spend OpenAI and ElevenLabs credit (there is no rate limit either); adding auth means adding CSRF handling to the templates' `fetch()` calls at the same time.
-- Chats have no owner field and no scoping — the sidebar lists every chat in the database for every visitor.
+- **All three GET list endpoints are paginated**, not just chunks. `DEFAULT_PAGINATION_CLASS = LimitOffsetPagination` with `PAGE_SIZE = 20` is global, so `/chats/api/`, `/chats/api/<pk>/messages/` and `/chats/api/<pk>/chunks/` all return `{"count", "next", "previous", "results"}` and all accept `limit`/`offset`. The frontend reads the chat list and chat history through them. Its cross-origin calls are allowed by `django-cors-headers` (`CorsMiddleware`, first in `MIDDLEWARE`) and `CORS_ALLOWED_ORIGINS`.
+- **The API is unauthenticated and effectively CSRF-exempt.** `DEFAULT_AUTHENTICATION_CLASSES` and `DEFAULT_PERMISSION_CLASSES` are both `[]`, so DRF never runs `SessionAuthentication.enforce_csrf`. POSTs without a CSRF token reach the view and are processed. Anyone who can reach the server can read every chat and spend OpenAI and ElevenLabs credit (there is no rate limit either). Adding `SessionAuthentication` makes DRF enforce CSRF on unsafe requests from logged-in sessions, so the frontend's calls would need CSRF handling at the same time.
+- Chats have no owner field and no scoping — `GET /chats/api/` lists every chat in the database for every caller.
 - **Transcribe (`/transcribe/`).** Multipart, one file field `audio`. Order: unknown chat → 404; then `TranscribeSerializer` → 400 for a missing/empty file, over 5 MB, or an extension other than `webm`/`mp4`/`m4a`/`wav` (checked by extension, not `content_type`; no `ogg`). Then `transcribe(...)` with the chat's `key_terms` and `title`, and `200 {"text": "..."}` (stripped; `""` when nothing was said). The client's filename is never forwarded: the provider gets `audio.<validated ext>`. The audio is never stored. If both providers fail: `503 {"detail": "Voice input is unavailable right now, please type your question."}`. Worst-case wait is both providers' per-phase timeouts added together. Like the ask endpoint it is unauthenticated, so anyone who can reach the server can spend ElevenLabs credits.
 - **Streaming protocol (`/messages/stream/`).** Body `{"question": "...", "mode": "text" | "voice"}`. `mode` is optional (default `"text"`); any other value is a 400 (`{"mode": ["\"loud\" is not a valid choice."]}`) before the stream starts. `mode` means voice mode was on for the turn, not how the question was entered; `"voice"` selects the voice answer prompt and the filler-cleaning rewrite, and is saved on both rows. `ChatMessageSerializer` returns it (`"mode": "text" | "voice"`), so both `GET /messages/` and the `done` event carry it. Response is `text/event-stream` with `Cache-Control: no-cache` and `X-Accel-Buffering: no`; every frame is `event: <name>\ndata: <single-line JSON>\n\n`:
   - `token` → `{"delta": "<text fragment>"}`, zero or more.
   - `done` → `[user_msg, assistant_msg]`, serialized with `ChatMessageSerializer` (fields `id`, `role`, `mode`, `content`, `content_html`, `created_at`; assistant `content_html` rendered server-side).
   - `error` → `{"detail": "The answer could not be generated. Please try again."}` — generic on purpose; the traceback goes to the server log only. Nothing is saved.
-  Exactly one of `done`/`error` ends each stream. The view overrides `perform_content_negotiation(force=True)` because `Accept: text/event-stream` matches no DRF renderer and would otherwise 406 before the view runs. `chat.html` consumes this with `fetch()` + `response.body.getReader()` (not `EventSource`, which cannot POST); it shows raw text via `textContent` while streaming and swaps in `content_html` on `done`, so `render_answer` stays the single renderer.
+  Exactly one of `done`/`error` ends each stream. The view overrides `perform_content_negotiation(force=True)` because `Accept: text/event-stream` matches no DRF renderer and would otherwise 406 before the view runs. Clients must read it with `fetch()` + a body reader, not `EventSource`, which cannot POST.
 - **Every ask holds a server worker for the whole answer** (about 6–7 s end to end in measured runs, longer for long answers) — the time is spent waiting on OpenAI. Fine under threaded `runserver`. For production (no app server is installed yet — `gunicorn` is not in `pyproject.toml`), use gunicorn's threaded worker class, e.g. `gunicorn config.wsgi --worker-class gthread --workers 2 --threads 8`, so one slow question doesn't block others. The streaming view is sync — under ASGI (uvicorn/daphne), Django consumes a sync generator fully via `sync_to_async(list)` before sending (`django/http/response.py`), which silently turns streaming back into one delayed response. Convert it to `async def` + LangChain `astream` before any move to ASGI.
 - The `last_id` / `id__gt` capture in `_event_stream` is racy: if two asks on the same chat overlap, one `done` event can include the other request's rows. Not fixed.
 
@@ -156,20 +146,8 @@ Loaded via `django-environ` from `.env` at project root.
 
 Required (no default — startup fails if missing): `SECRET_KEY`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT`. `OPENAI_API_KEY` is not read by `settings.py` — the OpenAI SDK picks it up from the environment, so it is required at request time rather than at startup.
 
-Optional: `DEBUG` (default `False`), `ALLOWED_HOSTS` (default `127.0.0.1`), `CSRF_TRUSTED_ORIGINS` (default `http://127.0.0.1:9001`), `CORS_ALLOWED_ORIGINS` (default `[]`, comma-separated), `ELEVENLABS_API_KEY` (default `""`; read as `settings.ELEVENLABS_API_KEY` for voice input — empty means ElevenLabs is skipped, so the server starts without it).
+Optional: `DEBUG` (default `False`), `ALLOWED_HOSTS` (default `127.0.0.1`), `CSRF_TRUSTED_ORIGINS` (default `http://127.0.0.1:9001`; only matters for an admin login reached through another origin, e.g. an HTTPS proxy — the API never checks CSRF), `CORS_ALLOWED_ORIGINS` (default `[]`, comma-separated), `ELEVENLABS_API_KEY` (default `""`; read as `settings.ELEVENLABS_API_KEY` for voice input — empty means ElevenLabs is skipped, so the server starts without it).
 
 ---
 
-*Verified 2026-11-02 against `main` @ `af78051` plus the streaming-only change in the working tree. Routes, pagination shape, CSRF behavior, the `runserver` default port, the 405 on `POST /messages/`, and the SSE protocol (events, headers, 400/404 before the stream, no save on disconnect, header timing) were checked by executing them, not read from prior docs. Not exercised: the ASGI buffering claim (read from `django/http/response.py`, `sync_to_async(list)`) and the `chat.html` consumer in a real browser.*
-
-*Voice-mode Stage 1 (`ChatMessage.mode`, `mode` in the ask body, the voice answer prompt) verified 2026-11-04 against `main` @ `aeb0e86` plus the B3 working-tree change, by real requests to `/messages/stream/`: no `mode` / `"voice"` / `"loud"` (400), and text vs voice answers on the same questions.*
-
-*Voice-mode B4 (`Chat.key_terms`) verified 2026-11-04 against `main` @ `7615cb5` plus the B4 working-tree change: real `POST /chats/api/` and `/reupload/` with generated PDFs (terms extracted, then replaced on re-upload), and upload/re-upload through the real view with the key-terms chain forced to raise (201/200, `key_terms == []`). `key_terms` is not exposed by any serializer.*
-
-*Voice-mode B5 (`/transcribe/`) verified 2026-11-04 against `main` @ `839509a` plus the B5 working-tree change: the seven 400/404/405 cases by real requests to the running server; two real ElevenLabs transcriptions (3.2 s wav with 16 keyterms, 1.8 s m4a without) through the real route and view, with the outgoing request observed (keyterms count, fixed filename); the retry setting checked offline against fake 503 responses (1 attempt vs the SDK default's 3). Not exercised: a real `webm`/`mp4` browser recording, nginx's upload limit, silence → `""`.*
-
-*Voice-mode B6 (OpenAI fallback) verified 2026-11-04 against `main` @ `3196437` plus the B6 working-tree change, offline only: eight scenarios through the real route, view, serializer and both SDKs, with httpx answering `api.elevenlabs.io` / `api.openai.com` locally (works; 401 wrong key → fallback, no pause; 402 `insufficient_credits` → pause; next request skips ElevenLabs; legacy `quota_exceeded` → pause; non-JSON 500 → fallback; no key → straight to OpenAI; both fail → 503), plus the OpenAI upload fields. **Not verified against the real OpenAI API:** that `gpt-transcribe` accepts the request and reads the `keywords[]` fields. The real ElevenLabs quota body has not been seen.*
-
-*Voice-mode B7 (filler cleaning) verified 2026-11-04 against `main` @ `6445853` plus the B7 working-tree change, offline only: text rewrite prompt byte-identical to before; `get_rewritten_query` for text/voice × with/without history with both chains replaced by recorders; `ask_stream` with rewrite, retrieval, rerank and generation replaced by recorders and the real `bulk_create` rolled back. **Not verified:** how well the real LLM removes fillers with `voice_query_rewriter_prompt` (no LLM call made).*
-
-*Voice-mode B8 (`mode` in message responses) verified 2026-11-05 against `main` @ `47679f7` plus the B8 working-tree change: real `GET /chats/api/11/messages/?limit=50` on the running server (every message has `mode`; 10 text / 24 voice, paired per turn), and the SSE `done` event through the real streaming view for `voice` and `text` with the rewrite/retrieve/rerank/generate steps faked and the save rolled back (both rows carry the request's `mode`).*
+*Last reviewed 2026-11-05 against `main` @ `8a93507`. Each section was verified by running it when that part was built; the commands and results are in `docs/changelogs/`. Not verified against real services: the ASGI buffering claim (read from `django/http/response.py`); that OpenAI `gpt-transcribe` accepts and uses the `keywords[]` fields; the real ElevenLabs out-of-credits error body; how well the LLM removes fillers in voice mode; a real `webm`/`mp4` browser recording.*

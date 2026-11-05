@@ -58,7 +58,7 @@ def _render_inline(text: str) -> str:
 def render_answer(text: str) -> str:
     """
     Convert a raw assistant answer (lightweight Markdown + "[Page N]" citations)
-    into safe HTML for display in the chat template.
+    into safe HTML (the `content_html` field of API responses).
 
     Supports paragraphs, unordered/ordered lists, **bold**, `code`, and turns
     every "[Page N]" reference into a styled citation badge.
