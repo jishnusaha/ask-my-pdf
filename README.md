@@ -8,7 +8,7 @@ AskMyPDF uses a RAG (Retrieval-Augmented Generation) pipeline to extract, chunk,
 
 ![Python](https://img.shields.io/badge/Python-3.13-blue)
 ![Django](https://img.shields.io/badge/Django-6.x-green)
-![LangChain](https://img.shields.io/badge/LangChain-1.3.x-orange)
+![LangChain](https://img.shields.io/badge/LangChain-1.x-orange)
 ![pgvector](https://img.shields.io/badge/pgvector-PostgreSQL-336791)
 
 ---

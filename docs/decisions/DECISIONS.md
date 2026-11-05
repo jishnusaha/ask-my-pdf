@@ -211,3 +211,19 @@ must not turn every question into an SSE `error` event.
 - Comparing `RERANK_THRESHOLD` with the old value `3`. Voyage's scores are on a
   different scale (the old threshold was a cross-encoder logit), and `0.5` is
   untuned.
+
+## 2026-11-05 — Only dependencies the app imports (or Django needs) are declared
+
+Removed `langchain`, `langchain-postgres` and `psycopg2-binary` (12 packages left
+`uv.lock`). The app uses `langchain_core`, `langchain_openai` and
+`langchain_text_splitters` directly, vector search goes through `pgvector.django`,
+and Django's PostgreSQL backend uses `psycopg` (v3), trying it before `psycopg2`.
+
+**Why:** smaller container image for the AWS Lambda deployment; the three were
+never imported, and nothing that stays depends on them (checked in the lock's
+dependency graph, plus lazy imports in the remaining packages).
+
+**Rules out:**
+- Re-adding `psycopg2-binary` as a second driver; psycopg 3 is the driver.
+- Re-adding `langchain-postgres` / the `langchain` meta-package without a code
+  path that imports them (`PGVector` would duplicate `pgvector.django`).
