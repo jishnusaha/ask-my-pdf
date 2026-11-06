@@ -22,7 +22,8 @@ Plan: `docs/plan/deployment/neon-database-plan.md`. Session started 2026-11-05 o
 - `CLAUDE.md`:
   - Database section: staging on Neon, plus the new connection settings;
   - Environment variables: `DJANGO_ENV_FILE` and the three `POSTGRES_*` options;
-  - "Last reviewed" footer.
+  - "Last reviewed" footer;
+  - Commands block: the staging `runserver` command (follow-up commit after `d37fce2`).
 - `docs/plan/deployment/neon-database-plan.md` (new, not yet committed before this
   session): status, D1 open item resolved, staging rule, Neon findings, Progress.
 - `docs/decisions/DECISIONS.md`: staging entry.

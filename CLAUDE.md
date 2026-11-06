@@ -18,6 +18,10 @@ python manage.py migrate
 # (plain `runserver` binds 8000). The VS Code "Django" launch config passes 9001.
 python manage.py runserver 9001
 
+# Same server against the Neon staging database instead of local Docker
+# (needs the gitignored .env.staging; migrations: see "Staging on Neon" below)
+DJANGO_ENV_FILE=.env.staging python manage.py runserver 9001
+
 # Lint with ruff
 uv run ruff check .
 uv run ruff format .
