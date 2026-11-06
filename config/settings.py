@@ -14,6 +14,8 @@ import environ
 import os
 from pathlib import Path
 
+from django.core.exceptions import ImproperlyConfigured
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -21,7 +23,15 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 env = environ.Env(
     DEBUG=(bool, False)  # Sets a default value if DEBUG is missing
 )
-environ.Env.read_env(os.path.join(BASE_DIR, ".env"))
+# DJANGO_ENV_FILE picks the env file instead of .env, e.g. .env.staging for the
+# Neon staging database. It replaces .env (no merging), so a value missing from
+# it fails startup rather than silently coming from the local file.
+# read_env ignores a missing file, so check it here: a typo must not fall back
+# to another database.
+ENV_FILE = BASE_DIR / os.environ.get("DJANGO_ENV_FILE", ".env")
+if "DJANGO_ENV_FILE" in os.environ and not ENV_FILE.is_file():
+    raise ImproperlyConfigured(f"DJANGO_ENV_FILE not found: {ENV_FILE}")
+environ.Env.read_env(ENV_FILE)
 
 
 # Quick-start development settings - unsuitable for production
@@ -114,6 +124,20 @@ DATABASES = {
         "PASSWORD": env("POSTGRES_PASSWORD"),
         "HOST": env("POSTGRES_HOST"),
         "PORT": env("POSTGRES_PORT"),
+        # Neon: set POSTGRES_SSLMODE=require. Local Docker has no TLS.
+        # POSTGRES_CHANNEL_BINDING=require for Neon (works there; local has no TLS).
+        "OPTIONS": {
+            "sslmode": env("POSTGRES_SSLMODE", default="prefer"),
+            "channel_binding": env("POSTGRES_CHANNEL_BINDING", default="prefer"),
+        },
+        # 0 = a new connection per request (local). The Lambda sets 60.
+        "CONN_MAX_AGE": env.int("POSTGRES_CONN_MAX_AGE", default=0),
+        # Neon closes every connection when the compute suspends; reconnect
+        # instead of failing on a dead reused one.
+        "CONN_HEALTH_CHECKS": True,
+        # Neon's pooler is PgBouncer in transaction mode, which cannot hold
+        # server-side cursors (.iterator()).
+        "DISABLE_SERVER_SIDE_CURSORS": True,
     }
 }
 

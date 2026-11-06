@@ -227,3 +227,19 @@ dependency graph, plus lazy imports in the remaining packages).
 - Re-adding `psycopg2-binary` as a second driver; psycopg 3 is the driver.
 - Re-adding `langchain-postgres` / the `langchain` meta-package without a code
   path that imports them (`PGVector` would duplicate `pgvector.django`).
+
+## 2026-11-06 — Staging is its own Neon project, selected with `DJANGO_ENV_FILE=.env.staging`
+
+Staging is a separate Neon project (`ask-my-pdf-staging`), not a branch of production:
+CU-hours are counted per project. The laptop reaches it only through
+`DJANGO_ENV_FILE=.env.staging` (gitignored). That file **replaces** `.env`; nothing is
+merged, and a missing file stops startup.
+
+**Why:** a value missing from the staging file must fail, not silently come from the
+local Docker `.env`. Production credentials still never go on the laptop.
+
+**Rules out:**
+- Merging `.env.staging` over `.env`.
+- Neon's `neon init` setup prompt: it writes credentials into `.env` as a URL the
+  settings do not read, and installs Neon skills and an MCP server.
+- A `DATABASE_URL` setting: the five `POSTGRES_*` values stay.

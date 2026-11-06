@@ -217,6 +217,33 @@ python manage.py runserver 9001
 
 Pass the port explicitly: plain `runserver` binds port 8000, but the frontend expects the API at `http://127.0.0.1:9001`.
 
+### Optional: run against the Neon staging database
+
+Staging is a separate [Neon](https://neon.com) project (Postgres 16). Its settings live in `.env.staging`, which is gitignored like `.env`. Create it by copying `.env` and replacing the database lines with the values from Neon's **pooled** connection string (the host contains `-pooler`):
+
+```env
+POSTGRES_DB=neondb
+POSTGRES_USER=<user>
+POSTGRES_PASSWORD=<password>
+POSTGRES_HOST=<host with -pooler>
+POSTGRES_PORT=5432
+POSTGRES_SSLMODE=require
+POSTGRES_CHANNEL_BINDING=require
+```
+
+`DJANGO_ENV_FILE=.env.staging` makes any command use that file instead of `.env`:
+
+```bash
+# migrations: through the direct host (the same host without -pooler)
+POSTGRES_HOST=<host without -pooler> DJANGO_ENV_FILE=.env.staging python manage.py migrate
+
+# check the result, then run the server, through the pooled host
+DJANGO_ENV_FILE=.env.staging python manage.py showmigrations
+DJANGO_ENV_FILE=.env.staging python manage.py runserver 9001
+```
+
+A `POSTGRES_HOST=...` in front of a command overrides the file for that command, because values already set in the shell are never replaced by the file. On a new Neon database, run `ALTER DATABASE neondb SET timezone TO 'UTC';` once in Neon's SQL editor: its default is `GMT`, and Django would otherwise send `SET TIME ZONE` on every connection through the pooler.
+
 The API is at `http://127.0.0.1:9001/chats/api/` (`ALLOWED_HOSTS` defaults to `127.0.0.1` only, so `localhost` is rejected unless you add it). For the UI, run the frontend with `NEXT_PUBLIC_API_URL=http://127.0.0.1:9001` and add its origin to `CORS_ALLOWED_ORIGINS`. The Django admin is at `/admin/` and needs a staff user (`python manage.py createsuperuser`).
 
 ---
@@ -343,6 +370,10 @@ Voice is a layer around the same RAG pipeline, not a second pipeline. The backen
 | `POSTGRES_PASSWORD` | PostgreSQL password |
 | `POSTGRES_HOST` | PostgreSQL host (e.g. `localhost`) |
 | `POSTGRES_PORT` | Host port for PostgreSQL (e.g. `9002`; Docker maps it to the container's `5432`) |
+| `POSTGRES_SSLMODE` | Optional, default `prefer` (TLS if the server offers it, otherwise unencrypted). Set `require` for Neon, which then refuses any connection without TLS |
+| `POSTGRES_CHANNEL_BINDING` | Optional, default `prefer`. `require` ties the password check to the TLS connection (staging on Neon uses it); it only works together with TLS |
+| `POSTGRES_CONN_MAX_AGE` | Optional, default `0` (a new database connection per request). Seconds to keep a connection for reuse; planned as `60` on Lambda only |
+| `DJANGO_ENV_FILE` | Set in the shell, not in a file. Env file to read **instead of** `.env` (e.g. `.env.staging`); nothing is merged. A file that does not exist stops startup |
 | `ALLOWED_HOSTS` | Comma-separated list of allowed hosts (e.g. `localhost,127.0.0.1`) |
 | `CSRF_TRUSTED_ORIGINS` | Optional, default `http://127.0.0.1:9001`. Only used by the admin login when it is reached through a different origin (e.g. an HTTPS proxy); the API does not check CSRF |
 | `CORS_ALLOWED_ORIGINS` | Optional, comma-separated origins allowed to call the API from a browser (e.g. the Next.js frontend at `http://localhost:3000`); default none |
