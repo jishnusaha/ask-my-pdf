@@ -1,0 +1,16 @@
+# Secrets: never inside the image (Lambda gets them as env variables)
+.env
+.env.*
+
+# Local Python environment (macOS builds) and caches
+.venv
+**/__pycache__
+**/*.pyc
+.ruff_cache
+
+# Not needed to run the app
+.git
+.vscode
+.claude
+docs
+media
