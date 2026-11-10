@@ -22,6 +22,11 @@ python manage.py runserver 9001
 # (needs the gitignored .env.staging; migrations: see "Staging on Neon" below)
 DJANGO_ENV_FILE=.env.staging python manage.py runserver 9001
 
+# Build the Lambda container image (Linux arm64) and run it locally on port 9001.
+# The image has no .env: every setting comes from --env-file (here: Neon staging).
+docker buildx build --platform linux/arm64 --provenance=false -t ask-my-pdf:local .
+docker run --rm -p 9001:8080 --env-file .env.staging ask-my-pdf:local
+
 # Lint with ruff
 uv run ruff check .
 uv run ruff format .
@@ -35,7 +40,7 @@ python manage.py test
 
 ## Architecture
 
-Backend-only Django project: a DRF API under `chats/api/` over a RAG pipeline implemented as a service layer, plus a speech-to-text service (`chats/services/voice/`) for voice mode. The UI is the separate Next.js app `ask-my-pdf-frontend` (its own repo, checked out at `../ask-my-pdf-frontend`). Voice-mode plan: `docs/plan/voice-mood/` (backend steps B1–B8 are built; see its Progress list).
+Backend-only Django project: a DRF API under `chats/api/` over a RAG pipeline implemented as a service layer, plus a speech-to-text service (`chats/services/voice/`) for voice mode. The UI is the separate Next.js app `ask-my-pdf-frontend` (its own repo, checked out at `../ask-my-pdf-frontend`). Voice-mode plan: `docs/plan/voice-mood/` (backend steps B1–B8 are built; see its Progress list). Staging runs on AWS Lambda as a container image (see "Deployment" below); deployment plan: `docs/plan/deployment/neon-database-plan.md`.
 
 **Data flow — PDF ingestion (API):**
 `ChatListCreateAPIView.create` → `serializer.save()` → **`ChatCreateSerializer.create`** does the real work: `parser.extract_text_by_page` → `embedder.chunk_pages` (also computes the SHA-256 `content_hash`) → `embedder.embed_chunks` → `key_terms.extract_key_terms(title, first 3 pages)` (one more LLM call, outside the transaction; `[]` on any failure, never fails the upload) → `ingestor.ingest_chunks(title, chunks, key_terms)` (atomic DB write). The view itself only re-serializes the result with `ChatSerializer` and returns 201.
@@ -78,10 +83,10 @@ Speech-to-text is not part of RAG, so it has its own package. `transcriber.py`: 
 3. **OpenAI** (`openai` SDK, model `gpt-transcribe`, `prompt="A question about a PDF titled <title>."`, `key_terms` as `extra_body={"keywords": [...]}` when non-empty; `timeout=15`, `max_retries=0`, client created per call so a missing `OPENAI_API_KEY` fails the request, not startup).
 4. Both failed → `TranscriptionUnavailable`, which the view turns into a 503.
 
-Each request logs `STT provider: elevenlabs` or `STT provider: openai` at INFO level, which is not printed: there is no `LOGGING` setting, so only WARNING and above reach the console.
+Each request logs `STT provider: elevenlabs` or `STT provider: openai` at INFO level. It is printed only when `DJANGO_LOG_LEVEL` is `INFO` or lower (default `WARNING`; see "Logging" below). The staging Lambda sets `INFO`.
 
 - **Quota detection reads the error body, not the status code** (a 401 can also mean a wrong key): `detail.code == "insufficient_credits"` (ElevenLabs' current error docs: type `payment_required`, HTTP 402) or the legacy `detail.status == "quota_exceeded"`. The docs call `status` a legacy field.
-- **The pause flag lives in the default `LocMemCache`** (no `CACHES` setting): one per worker process, so with several gunicorn workers each one discovers empty credits separately. Restarting the server clears it.
+- **The pause flag lives in the default `LocMemCache`** (no `CACHES` setting): one per worker process, so with several gunicorn workers each one discovers empty credits separately. Restarting the server clears it. On Lambda that means one flag per environment, lost at every cold start.
 - The `openai` 2.44.0 SDK has no `keywords` parameter; in the multipart upload it encodes the list as repeated `keywords[]` fields (observed offline).
 - `key_terms` are sent as `keyterms` only when non-empty (`+20%` cost per the SDK docstring; chats created before key terms have `[]`).
 - `tag_audio_events=False`, so no `(laughter)`-style tags end up in the question text.
@@ -93,7 +98,8 @@ Each request logs `STT provider: elevenlabs` or `STT provider: openai` at INFO l
 
 - The Voyage `client` and `OpenAIEmbeddings` / `splitter` instances are initialized once at module import time — they are singletons per Django worker process. The Voyage client reads `VOYAGE_API_KEY` from the environment **when it is constructed**, so a key added to `.env` needs a server restart. A missing key does not fail startup; every rerank call then raises and takes the fallback.
 - **Reranking fails open, unlike the rest of the pipeline.** A Voyage failure never becomes an SSE `error` event: the answer is generated from unreranked chunks, and the only trace is the logged traceback. In `voyageai` 0.5.0 `max_retries` is the total attempt count (`tenacity.stop_after_attempt`), so `max_retries=2` is one retry, only on `RateLimitError` / `ServiceUnavailableError` / `Timeout`, with a 1–2 s backoff. A hanging Voyage API therefore delays the first token by about 20 s before the fallback; `timeout=10` is `requests`' per-phase timeout (connect, then each read), not a total cap.
-- The `logger.debug("rerank scores: ...")` line in `reranker.py` is meant for tuning `RERANK_THRESHOLD`, but it is never printed under the current settings (no `LOGGING`; only WARNING and above).
+- The `logger.debug("rerank scores: ...")` line in `reranker.py` is meant for tuning `RERANK_THRESHOLD`. It is printed only with `DJANGO_LOG_LEVEL=DEBUG`, which also turns on DEBUG output from every library that logs through the root logger (`httpx`, `openai`, …), so expect a lot of noise.
+- **Logging** (`LOGGING` in `config/settings.py`): one `StreamHandler` to stderr (on Lambda, CloudWatch collects it), format `%(levelname)s %(name)s: %(message)s`. The `django` logger is fixed at `INFO` and does not propagate, so request warnings and 500 tracebacks (`django.request`) are printed even with `DEBUG=False`. Django's default config would only mail them to `ADMINS`, which is unset. Everything else, the app's `chats.*` loggers and third-party libraries alike, uses the root level `DJANGO_LOG_LEVEL` (default `WARNING`). At `INFO` that also prints `httpx` request lines. Checked 2026-11-10 by reading each logger's effective level under unset / `INFO` / `DEBUG`.
 - **One LLM instance serves every call.** `query_rewriter.py`, `generate_response.py` and `key_terms.py` all import the same `llm` from `config.py`; there is no separate cheaper model for rewriting or key terms. Any change to `config.llm` affects all of them.
 - `TOKEN_BUFFER` does double duty: it is both the reserve subtracted from the history budget *and* the `max_tokens` output cap on the `llm` instance. Changing it changes both behaviors.
 - `ChatMessage.content` stores raw markdown + `[Page N]` citation markers. `ChatMessageSerializer.content_html` renders it with `parser.render_answer`, for both the SSE `done` event and `GET /messages/`; `content_html` is `null` for user messages. The frontend shows the raw streamed text, then swaps in `content_html` on `done`, so there is one renderer.
@@ -140,8 +146,44 @@ Only two prefixes are routed: `/admin/` and `/chats/api/` (`config/urls.py` moun
   - `done` → `[user_msg, assistant_msg]`, serialized with `ChatMessageSerializer` (fields `id`, `role`, `mode`, `content`, `content_html`, `created_at`; assistant `content_html` rendered server-side).
   - `error` → `{"detail": "The answer could not be generated. Please try again."}` — generic on purpose; the traceback goes to the server log only. Nothing is saved.
   Exactly one of `done`/`error` ends each stream. The view overrides `perform_content_negotiation(force=True)` because `Accept: text/event-stream` matches no DRF renderer and would otherwise 406 before the view runs. Clients must read it with `fetch()` + a body reader, not `EventSource`, which cannot POST.
-- **Every ask holds a server worker for the whole answer** (about 6–7 s end to end in measured runs, longer for long answers) — the time is spent waiting on OpenAI. Fine under threaded `runserver`. For production (no app server is installed yet — `gunicorn` is not in `pyproject.toml`), use gunicorn's threaded worker class, e.g. `gunicorn config.wsgi --worker-class gthread --workers 2 --threads 8`, so one slow question doesn't block others. The streaming view is sync — under ASGI (uvicorn/daphne), Django consumes a sync generator fully via `sync_to_async(list)` before sending (`django/http/response.py`), which silently turns streaming back into one delayed response. Convert it to `async def` + LangChain `astream` before any move to ASGI.
+- **Every ask holds a server worker for the whole answer** (about 6–7 s end to end in measured runs, longer for long answers) — the time is spent waiting on OpenAI. Fine under threaded `runserver`. `gunicorn` is a dependency (26.2.0). On Lambda the image runs **one sync worker**, because Lambda sends each environment one request at a time and scales by starting more environments. On a normal server, use gunicorn's threaded worker class instead, e.g. `gunicorn config.wsgi --worker-class gthread --workers 2 --threads 8`, so one slow question doesn't block others. The streaming view is sync — under ASGI (uvicorn/daphne), Django consumes a sync generator fully via `sync_to_async(list)` before sending (`django/http/response.py`), which silently turns streaming back into one delayed response. Convert it to `async def` + LangChain `astream` before any move to ASGI.
 - The `last_id` / `id__gt` capture in `_event_stream` is racy: if two asks on the same chat overlap, one `done` event can include the other request's rows. Not fixed.
+
+### Deployment (AWS Lambda, staging only)
+
+Set up by hand on 2026-11-10 (changelog `docs/changelogs/2026-11-10-lambda-staging-deployment.md`). There is no CI/CD yet (plan steps D4/D5), and no production Lambda or production Neon project yet.
+
+- **Function** `ask-my-pdf-staging`: `us-east-1`, `arm64`, 1024 MB, timeout 120 s, no VPC. Its execution role only allows writing CloudWatch Logs. The **Function URL** has auth `NONE` and invoke mode `RESPONSE_STREAM` (SSE streams through it; verified with the frontend). CORS is **not** configured on the Function URL: Django's `corsheaders` does it, and enabling both would send duplicate CORS headers. There is no API Gateway.
+- **Image**: ECR private repo `ask-my-pdf` with tag immutability. The tag is the git short SHA, so each push needs a new commit. A lifecycle rule keeps the 2 newest images. That rule counts images, not deployments, so pushing two images without deploying them can expire the one the Lambda runs.
+- **`Dockerfile`**:
+  - Base `python:3.13-slim`.
+  - AWS Lambda Web Adapter 1.1.0 copied to `/opt/extensions/lambda-adapter`. It turns Lambda events into HTTP requests to port 8080; `AWS_LWA_INVOKE_MODE=response_stream` makes it stream the response.
+  - Dependencies: `uv sync --locked --no-dev --no-install-project` into `/app/.venv` (on `PATH`). The `uv` 0.9.15 binary and its cache are mounted for that step only, so neither is in the image (1.08 GB without that; 666 MB unpacked / ~133 MB compressed in ECR with it).
+  - `COPY . .` copies the folder as it is on disk minus `.dockerignore`, untracked files included.
+  - `CMD`: `gunicorn config.wsgi`, 1 sync worker, `--timeout 120`, `--no-control-socket`. gunicorn 25.1+ otherwise creates a control socket under `$HOME/.gunicorn/`, and Lambda's filesystem is read-only except `/tmp`.
+  - Build with `--platform linux/arm64 --provenance=false`: Lambda rejects the provenance attestation manifest that buildx adds by default.
+- **No `.env` in the image** (`.dockerignore` excludes `.env` and `.env.*`). `read_env` skips the missing file (it only logs at INFO), so every setting comes from the Lambda's environment variables. They were entered in the console:
+  - `SECRET_KEY` (its own key, not the laptop's);
+  - `DEBUG=False`;
+  - `ALLOWED_HOSTS` = the Function URL host;
+  - `CORS_ALLOWED_ORIGINS=http://localhost:3000` (the local frontend);
+  - `CSRF_TRUSTED_ORIGINS`;
+  - the `POSTGRES_*` values: **pooled** host, `POSTGRES_SSLMODE=require`, `POSTGRES_CHANNEL_BINDING=require`, `POSTGRES_CONN_MAX_AGE=60`;
+  - `DJANGO_LOG_LEVEL=INFO`;
+  - `OPENAI_API_KEY`, `VOYAGE_API_KEY`, `ELEVENLABS_API_KEY`, `VOYAGE_RERANK_MODEL`.
+
+  Do **not** add `LANGCHAIN_*`: `LANGCHAIN_TRACING_V2=true` makes the installed `langsmith` package send prompts, PDF text and questions to LangSmith.
+- **Migrations are not run by the Lambda.** Run them from the laptop through the direct host (see "Staging on Neon").
+- **Cold start.** The Web Adapter polls `GET /` until it gets any status from 100 to 499. That request is a 404, so every cold start logs `WARNING django.request: Not Found: /`, which is harmless. It is also the first request Django handles, so it is when the URLconf and the views (LangChain, OpenAI, Voyage, ElevenLabs, pypdf) get imported. That import time therefore counts as Lambda init. Measured 2026-11-10 with `GET /chats/api/` from the developer's laptop:
+  - **Cold**: 6.5–7.3 s total. `Init Duration` 4.9 s, `Duration` 0.66 s, max memory 286 MB. Lambda bills the init time (`Billed Duration` 5.5 s).
+  - **Warm**: 0.86–0.93 s.
+
+  The very first request after the first deploy took 45 s; its cause was not confirmed (logs deleted).
+- **Logs**: CloudWatch log group `/aws/lambda/ask-my-pdf-staging` (`aws logs tail /aws/lambda/ask-my-pdf-staging --since 30m`). In a database connection error, psycopg's IPv6 attempts fail with `Cannot assign requested address`, because Lambda outside a VPC has no IPv6 egress. Those lines are noise; the real error is on the IPv4 attempts.
+- **Known gaps (unchanged on purpose for now):**
+  - The URL is public and unauthenticated, with no reserved-concurrency cap, so anyone with the URL can spend API credit. The user chose to leave this until authentication is added.
+  - The Function URL request limit is 6 MB (AWS docs), so larger PDF uploads will fail. Not tested.
+  - `/admin/` static files are not served (no `collectstatic`, no static file server). Not tested.
 
 ### Tests
 
@@ -153,8 +195,8 @@ Loaded via `django-environ` from `.env` at project root, or from the file named 
 
 Required (no default — startup fails if missing): `SECRET_KEY`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT`. `OPENAI_API_KEY` is not read by `settings.py` — the OpenAI SDK picks it up from the environment, so it is required at request time rather than at startup. `VOYAGE_API_KEY` is likewise not read by `settings.py`: the `voyageai` SDK reads it from the environment when `reranker.py` is imported (django-environ's `read_env` has put `.env` into `os.environ` by then). Without it the server starts and answers still work, just without reranking (see the fail-open note above).
 
-Optional: `DEBUG` (default `False`), `ALLOWED_HOSTS` (default `127.0.0.1`), `CSRF_TRUSTED_ORIGINS` (default `http://127.0.0.1:9001`; only matters for an admin login reached through another origin, e.g. an HTTPS proxy — the API never checks CSRF), `CORS_ALLOWED_ORIGINS` (default `[]`, comma-separated), `ELEVENLABS_API_KEY` (default `""`; read as `settings.ELEVENLABS_API_KEY` for voice input — empty means ElevenLabs is skipped, so the server starts without it), `VOYAGE_RERANK_MODEL` (read as `settings.VOYAGE_RERANK_MODEL` → `config.RERANK_MODEL`; missing or empty means `rerank-3-lite`, so local and prod can run different models), `POSTGRES_SSLMODE` (default `prefer`; Neon: `require`), `POSTGRES_CHANNEL_BINDING` (default `prefer`; Neon: `require`), `POSTGRES_CONN_MAX_AGE` (int seconds, default `0`; planned `60` on Lambda only; Django's docs advise against it under `runserver`, which opens a new thread per request). django-environ skips `.env` lines with spaces around `=` (it prints `Invalid line: ...` and the default is used), so write `VOYAGE_RERANK_MODEL=rerank-3-lite`.
+Optional: `DEBUG` (default `False`), `ALLOWED_HOSTS` (default `127.0.0.1`), `CSRF_TRUSTED_ORIGINS` (default `http://127.0.0.1:9001`; only matters for an admin login reached through another origin, e.g. an HTTPS proxy — the API never checks CSRF), `CORS_ALLOWED_ORIGINS` (default `[]`, comma-separated), `ELEVENLABS_API_KEY` (default `""`; read as `settings.ELEVENLABS_API_KEY` for voice input — empty means ElevenLabs is skipped, so the server starts without it), `VOYAGE_RERANK_MODEL` (read as `settings.VOYAGE_RERANK_MODEL` → `config.RERANK_MODEL`; missing or empty means `rerank-3-lite`, so local and prod can run different models), `POSTGRES_SSLMODE` (default `prefer`; Neon: `require`), `POSTGRES_CHANNEL_BINDING` (default `prefer`; Neon: `require`), `POSTGRES_CONN_MAX_AGE` (int seconds, default `0`; `60` on the staging Lambda; Django's docs advise against it under `runserver`, which opens a new thread per request), `DJANGO_LOG_LEVEL` (root log level, default `WARNING`; see "Logging"). django-environ skips `.env` lines with spaces around `=` (it prints `Invalid line: ...` and the default is used), so write `VOYAGE_RERANK_MODEL=rerank-3-lite`.
 
 ---
 
-*Last reviewed 2026-11-05 against `main` @ `8a93507`; the reranker parts against `448cea8` plus `docs/changelogs/2026-11-05-voyage-reranker-cleanup.md`; the database settings and Neon staging against `9d37456` plus `docs/changelogs/2026-11-06-neon-staging-database.md`. Each section was verified by running it when that part was built; the commands and results are in `docs/changelogs/`. Not verified against real services: the ASGI buffering claim (read from `django/http/response.py`); that OpenAI `gpt-transcribe` accepts and uses the `keywords[]` fields; the real ElevenLabs out-of-credits error body; how well the LLM removes fillers in voice mode; a real `webm`/`mp4` browser recording; a live Voyage rerank call (the reranker was exercised with a mocked client only) and whether `RERANK_THRESHOLD = 0.5` suits its scores.*
+*Last reviewed 2026-11-05 against `main` @ `8a93507`; the reranker parts against `448cea8` plus `docs/changelogs/2026-11-05-voyage-reranker-cleanup.md`; the database settings and Neon staging against `9d37456` plus `docs/changelogs/2026-11-06-neon-staging-database.md`; logging, the `Dockerfile` and the Lambda deployment against `e516b5c` plus `docs/changelogs/2026-11-10-lambda-staging-deployment.md` (the AWS setup was observed in the console and CLI output, not read from code). Each section was verified by running it when that part was built; the commands and results are in `docs/changelogs/`. Not verified against real services: the ASGI buffering claim (read from `django/http/response.py`); that OpenAI `gpt-transcribe` accepts and uses the `keywords[]` fields; the real ElevenLabs out-of-credits error body; how well the LLM removes fillers in voice mode; a real `webm`/`mp4` browser recording; a live Voyage rerank call (the reranker was exercised with a mocked client only) and whether `RERANK_THRESHOLD = 0.5` suits its scores; on Lambda, a PDF upload, the 6 MB request limit, `/admin/`, voice transcription, and `aws lambda update-function-code` (the first image was picked in the console).*

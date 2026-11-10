@@ -81,6 +81,8 @@ User Question  (mode = "text" or "voice")
 | Vector Store | pgvector (PostgreSQL) |
 | PDF Parsing | pypdf |
 | Package Manager | uv |
+| App server | gunicorn (inside the container image) |
+| Deployment | AWS Lambda container image (arm64) + AWS Lambda Web Adapter, Function URL with response streaming; Neon Postgres (staging) |
 
 ---
 
@@ -125,8 +127,11 @@ ask-my-pdf/
 │   ├── decisions/
 │   │   └── DECISIONS.md      # architectural decisions and rejected alternatives
 │   └── plan/
+│       ├── deployment/       # Neon + AWS Lambda deployment plan
 │       └── voice-mood/       # voice-mode plan (overview, backend, frontend)
-├── docker-compose.yml
+├── Dockerfile                # AWS Lambda container image (Web Adapter + gunicorn)
+├── .dockerignore             # keeps .env files and local caches out of the image
+├── docker-compose.yml        # local PostgreSQL + pgvector
 ├── .env
 └── manage.py
 ```
@@ -138,7 +143,7 @@ ask-my-pdf/
 ### Prerequisites
 
 - Python 3.13+
-- Docker (for PostgreSQL with pgvector)
+- Docker (for PostgreSQL with pgvector, and for building the Lambda image)
 - OpenAI API key
 - Voyage AI API key for reranking (without it, answers still work but chunks are not reranked)
 - Optional, for voice input: an ElevenLabs API key (without it, speech-to-text uses OpenAI only)
@@ -248,6 +253,84 @@ The API is at `http://127.0.0.1:9001/chats/api/` (`ALLOWED_HOSTS` defaults to `1
 
 ---
 
+## Deployment (AWS Lambda)
+
+Staging runs on AWS Lambda as a container image and uses the Neon staging database. Production (its own Neon project and Lambda) and CI/CD are not set up yet; see `docs/plan/deployment/neon-database-plan.md`.
+
+```
+Browser / frontend
+  → Lambda Function URL            (public HTTPS URL, auth NONE, invoke mode RESPONSE_STREAM)
+  → AWS Lambda Web Adapter         (Lambda extension: turns the event into an HTTP request)
+  → gunicorn on port 8080          (1 sync worker)
+  → Django                         (same code as local)
+  → Neon Postgres, pooled host     (TLS required)
+```
+
+### The image
+
+- `Dockerfile` builds on `python:3.13-slim` and copies the Web Adapter into `/opt/extensions/`. `AWS_LWA_INVOKE_MODE=response_stream` makes the adapter stream responses, so the answer streaming works through Lambda.
+- Dependencies are installed with `uv sync --locked --no-dev` into `/app/.venv`. `uv` itself and its download cache are only mounted during that step, so they are not part of the image.
+- gunicorn runs with `--no-control-socket`, because Lambda's filesystem is read-only except `/tmp`.
+- `.dockerignore` keeps `.env` and `.env.*` out of the image. On Lambda, every setting comes from the function's environment variables.
+
+### Build and test locally
+
+The image targets Linux on ARM (`arm64`), the architecture the Lambda uses:
+
+```bash
+docker buildx build --platform linux/arm64 --provenance=false -t ask-my-pdf:local .
+docker run --rm -p 9001:8080 --env-file .env.staging ask-my-pdf:local
+curl -i http://127.0.0.1:9001/chats/api/
+```
+
+`--provenance=false` is required: Lambda rejects the extra attestation manifest that `buildx` adds by default.
+
+### Push and deploy
+
+The image goes to a private ECR repository, `ask-my-pdf`. Tags are immutable, and the tag is the git commit (`git rev-parse --short HEAD`), so every new image needs a new commit. A lifecycle rule keeps the 2 newest images.
+
+```bash
+REGISTRY=<account-id>.dkr.ecr.us-east-1.amazonaws.com
+TAG=$(git rev-parse --short HEAD)
+aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+docker buildx build --platform linux/arm64 --provenance=false -t "$REGISTRY/ask-my-pdf:$TAG" .
+docker push "$REGISTRY/ask-my-pdf:$TAG"
+aws lambda update-function-code --function-name ask-my-pdf-staging --image-uri "$REGISTRY/ask-my-pdf:$TAG"
+```
+
+The first deployment selected the image in the Lambda console; the `update-function-code` line has not been run yet.
+
+### Lambda settings (staging)
+
+| Setting | Value |
+|---|---|
+| Function | `ask-my-pdf-staging`, `us-east-1`, `arm64` |
+| Memory / timeout | 1024 MB / 120 s |
+| Function URL | auth `NONE`, invoke mode `RESPONSE_STREAM`, no CORS (Django's `django-cors-headers` handles it) |
+| Execution role | basic: writes CloudWatch Logs only |
+| Logs | CloudWatch log group `/aws/lambda/ask-my-pdf-staging` |
+
+Environment variables are the same as in [Environment Variables](#environment-variables), with these values:
+- `ALLOWED_HOSTS` = the Function URL host;
+- `CORS_ALLOWED_ORIGINS` = the frontend's origin;
+- `POSTGRES_HOST` = Neon's **pooled** host;
+- `POSTGRES_SSLMODE` and `POSTGRES_CHANNEL_BINDING` = `require`;
+- `POSTGRES_CONN_MAX_AGE=60`;
+- `DEBUG=False`;
+- `DJANGO_LOG_LEVEL=INFO`.
+
+The Lambda does not run migrations. Run them from your machine through Neon's direct host, as in the staging section above.
+
+### What to expect
+
+- **Cold start.** A request that finds no running environment waits for one to start. Measured on staging: about 6.5–7 s in total, of which about 4.9 s is Python and Django loading (Lambda's `Init Duration`). Requests to an environment that is already running ("warm") took about 0.9 s for `GET /chats/api/`. The init time is billed.
+- Each cold start logs `WARNING django.request: Not Found: /`. That is the Web Adapter checking that the app is up: any answer, a 404 included, means "ready".
+- **The staging URL is public and unauthenticated**, like the API itself, and has no concurrency cap: anyone with the URL can spend OpenAI, Voyage AI and ElevenLabs credit. Keep the URL private, and set spending limits on those accounts.
+- Lambda limits a request body to 6 MB, so PDFs larger than that cannot be uploaded through the Function URL (not tested yet).
+- `/admin/` static files (CSS) are not served on Lambda (not tested yet).
+
+---
+
 ## Data Models
 
 ```
@@ -303,7 +386,7 @@ In text mode the first question of a chat is not rewritten (there is no history 
 
 After retrieval, the question and the retrieved chunks are sent to Voyage AI's hosted reranker (model from `VOYAGE_RERANK_MODEL`, default `rerank-3-lite`), which scores each `(query, chunk)` pair together — unlike the bi-encoder embedder which encodes them separately. This produces more accurate relevance scores. Chunks with a `relevance_score` below `RERANK_THRESHOLD = 0.5` are filtered out entirely. If all chunks are filtered, the top-ranked chunk is kept as a fallback. In text mode the chunks are scored against the original question; in voice mode against the filler-free rewritten query, since fillers add noise to the scores.
 
-If the Voyage call fails for any reason (missing or wrong `VOYAGE_API_KEY`, timeout, 5xx, rate limit), the error is logged and the question is answered with the first `RERANK_FALLBACK_K = 5` chunks in vector order. The question still gets an answer. The client uses a 10 s timeout and 2 attempts in total (one retry, only on rate limit / 503 / timeout), so a hanging Voyage API delays the first answer token by roughly 20 s before the fallback kicks in; the timeout applies to connecting and to each wait for data separately, so it is not a hard cap. The threshold is a starting point. The scores are logged at `DEBUG` level (`rerank scores: [...]`) for tuning, but the project has no `LOGGING` setting, so only warnings and errors are printed (the rerank-failure traceback is): add a `LOGGING` config that sets the `chats` logger to `DEBUG` to see the scores.
+If the Voyage call fails for any reason (missing or wrong `VOYAGE_API_KEY`, timeout, 5xx, rate limit), the error is logged and the question is answered with the first `RERANK_FALLBACK_K = 5` chunks in vector order. The question still gets an answer. The client uses a 10 s timeout and 2 attempts in total (one retry, only on rate limit / 503 / timeout), so a hanging Voyage API delays the first answer token by roughly 20 s before the fallback kicks in; the timeout applies to connecting and to each wait for data separately, so it is not a hard cap. The threshold is a starting point. The scores are logged at `DEBUG` level (`rerank scores: [...]`) for tuning. They are printed only with `DJANGO_LOG_LEVEL=DEBUG`, which also prints the DEBUG output of every library (`httpx`, `openai`, …). By default (`WARNING`) only warnings and errors are printed; the rerank-failure traceback is one of them.
 
 Every question (or its rewritten form) and the text of its retrieved chunks are sent to Voyage AI, a third party — mention this in the privacy policy alongside OpenAI.
 
@@ -332,7 +415,7 @@ data: [{...user message...}, {...assistant message, with content_html...}]
 
 Streaming is the only way to ask a question. `/chats/api/<pk>/messages/` only lists messages (`GET`); a `POST` there returns 405.
 
-**Deployment note:** the streaming view is synchronous and relies on a WSGI server. Use a threaded server such as `gunicorn config.wsgi --worker-class gthread --threads 8`, since each question holds a worker for the duration of the answer. Under an ASGI server (uvicorn/daphne), Django would buffer the whole answer before sending it, silently disabling streaming.
+**Deployment note:** the streaming view is synchronous and relies on a WSGI server, and each question holds a worker for the duration of the answer. On a normal server, use a threaded server such as `gunicorn config.wsgi --worker-class gthread --threads 8`. On AWS Lambda the image runs a single sync gunicorn worker: Lambda gives each environment one request at a time and handles more requests by starting more environments. Under an ASGI server (uvicorn/daphne), Django would buffer the whole answer before sending it, silently disabling streaming.
 
 ### Source Citations
 
@@ -372,7 +455,8 @@ Voice is a layer around the same RAG pipeline, not a second pipeline. The backen
 | `POSTGRES_PORT` | Host port for PostgreSQL (e.g. `9002`; Docker maps it to the container's `5432`) |
 | `POSTGRES_SSLMODE` | Optional, default `prefer` (TLS if the server offers it, otherwise unencrypted). Set `require` for Neon, which then refuses any connection without TLS |
 | `POSTGRES_CHANNEL_BINDING` | Optional, default `prefer`. `require` ties the password check to the TLS connection (staging on Neon uses it); it only works together with TLS |
-| `POSTGRES_CONN_MAX_AGE` | Optional, default `0` (a new database connection per request). Seconds to keep a connection for reuse; planned as `60` on Lambda only |
+| `POSTGRES_CONN_MAX_AGE` | Optional, default `0` (a new database connection per request). Seconds to keep a connection for reuse; `60` on Lambda only |
+| `DJANGO_LOG_LEVEL` | Optional, default `WARNING`. Log level for the app and third-party libraries (`INFO` also shows which speech-to-text provider answered; `DEBUG` shows rerank scores and is noisy). Django's own `django` logger is always `INFO`, so request errors and their tracebacks are printed even with `DEBUG=False` |
 | `DJANGO_ENV_FILE` | Set in the shell, not in a file. Env file to read **instead of** `.env` (e.g. `.env.staging`); nothing is merged. A file that does not exist stops startup |
 | `ALLOWED_HOSTS` | Comma-separated list of allowed hosts (e.g. `localhost,127.0.0.1`) |
 | `CSRF_TRUSTED_ORIGINS` | Optional, default `http://127.0.0.1:9001`. Only used by the admin login when it is reached through a different origin (e.g. an HTTPS proxy); the API does not check CSRF |
@@ -453,6 +537,8 @@ All three `GET` list endpoints are paginated (`limit`/`offset`, 20 per page by d
 - [x] REST API for every operation
 - [x] Streaming responses (Server-Sent Events)
 - [x] Voice mode (speech-to-text with fallback, key-term hints, spoken-style answers)
+- [x] AWS Lambda deployment (staging)
+- [ ] CI/CD and a production environment
 - [ ] Multi-PDF support per chat
 - [ ] User authentication
 - [ ] Export chat history

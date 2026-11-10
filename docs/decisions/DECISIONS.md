@@ -243,3 +243,28 @@ local Docker `.env`. Production credentials still never go on the laptop.
 - Neon's `neon init` setup prompt: it writes credentials into `.env` as a URL the
   settings do not read, and installs Neon skills and an MCP server.
 - A `DATABASE_URL` setting: the five `POSTGRES_*` values stay.
+
+## 2026-11-10 — Lambda packaging: container image + Web Adapter + Function URL; CORS in Django
+
+The backend runs on AWS Lambda as an `arm64` container image (`Dockerfile`):
+- the AWS Lambda Web Adapter in front of gunicorn (one sync worker), with
+  `AWS_LWA_INVOKE_MODE=response_stream`;
+- a Function URL (invoke mode `RESPONSE_STREAM`).
+
+ECR tags are immutable and equal the git short SHA. Staging (`ask-my-pdf-staging`) comes
+first; production gets its own Lambda and Neon project.
+
+**Why:**
+- The unpacked dependencies (666 MB image) exceed the zip package limit.
+- The adapter keeps the WSGI app unchanged, and streaming works end to end (verified).
+- The Function URL costs nothing.
+- Lambda sends one request per environment at a time, so more gunicorn workers or
+  threads would sit idle.
+
+**Rules out:**
+- API Gateway HTTP API: it buffers responses, which breaks SSE.
+- API Gateway REST API, for now: it costs per request and adds nothing needed yet.
+- Configuring CORS on the Function URL as well as in `django-cors-headers`: duplicate
+  headers.
+- gthread or multiple workers on Lambda.
+- Running `migrate` from inside the Lambda (already ruled out in the plan, D5).
