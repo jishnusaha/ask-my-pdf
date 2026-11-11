@@ -82,6 +82,7 @@ User Question  (mode = "text" or "voice")
 | PDF Parsing | pypdf |
 | Package Manager | uv |
 | App server | gunicorn (inside the container image) |
+| Static files | WhiteNoise (serves the admin's CSS/JS from Django itself; no S3 or CDN) |
 | Deployment | AWS Lambda container image (arm64) + AWS Lambda Web Adapter, Function URL with response streaming; Neon Postgres (staging) |
 
 ---
@@ -270,8 +271,9 @@ Browser / frontend
 
 - `Dockerfile` builds on `python:3.13-slim` and copies the Web Adapter into `/opt/extensions/`. `AWS_LWA_INVOKE_MODE=response_stream` makes the adapter stream responses, so the answer streaming works through Lambda.
 - Dependencies are installed with `uv sync --locked --no-dev` into `/app/.venv`. `uv` itself and its download cache are only mounted during that step, so they are not part of the image.
+- `python manage.py collectstatic` runs during the build and copies the static files (admin CSS/JS) into `/app/staticfiles`. WhiteNoise serves them from there, because Django serves no static files with `DEBUG=False`. The settings need a secret key and database values to load, so the build passes dummy values to that one command only; `collectstatic` never uses them.
 - gunicorn runs with `--no-control-socket`, because Lambda's filesystem is read-only except `/tmp`.
-- `.dockerignore` keeps `.env` and `.env.*` out of the image. On Lambda, every setting comes from the function's environment variables.
+- `.dockerignore` keeps `.env` and `.env.*` out of the image. On Lambda, every setting comes from the function's environment variables. It also keeps out a local `staticfiles/`, so the image only has the files the build collected.
 
 ### Build and test locally
 
@@ -281,6 +283,7 @@ The image targets Linux on ARM (`arm64`), the architecture the Lambda uses:
 docker buildx build --platform linux/arm64 --provenance=false -t ask-my-pdf:local .
 docker run --rm -p 9001:8080 --env-file .env.staging ask-my-pdf:local
 curl -i http://127.0.0.1:9001/chats/api/
+curl -I http://127.0.0.1:9001/static/admin/css/base.css   # 200, Content-Type: text/css
 ```
 
 `--provenance=false` is required: Lambda rejects the extra attestation manifest that `buildx` adds by default.
@@ -289,16 +292,26 @@ curl -i http://127.0.0.1:9001/chats/api/
 
 The image goes to a private ECR repository, `ask-my-pdf`. Tags are immutable, and the tag is the git commit (`git rev-parse --short HEAD`), so every new image needs a new commit. A lifecycle rule keeps the 2 newest images.
 
+Commit first: the tag comes from `HEAD`, so an image built from uncommitted changes would carry the previous commit's tag.
+
 ```bash
-REGISTRY=<account-id>.dkr.ecr.us-east-1.amazonaws.com
+ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+REGISTRY=$ACCOUNT.dkr.ecr.us-east-1.amazonaws.com
 TAG=$(git rev-parse --short HEAD)
-aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin "$REGISTRY"
 docker buildx build --platform linux/arm64 --provenance=false -t "$REGISTRY/ask-my-pdf:$TAG" .
 docker push "$REGISTRY/ask-my-pdf:$TAG"
-aws lambda update-function-code --function-name ask-my-pdf-staging --image-uri "$REGISTRY/ask-my-pdf:$TAG"
+aws lambda update-function-code --function-name ask-my-pdf-staging \
+  --image-uri "$REGISTRY/ask-my-pdf:$TAG" --region us-east-1 \
+  --query '{Status:LastUpdateStatus,CodeSha256:CodeSha256}'
+aws lambda wait function-updated --function-name ask-my-pdf-staging --region us-east-1
 ```
 
-The first deployment selected the image in the Lambda console; the `update-function-code` line has not been run yet.
+- **Keep the `--query` on `update-function-code`.** Without it the command prints the whole function configuration, including every environment variable in plain text (secret key, database password, API keys).
+- `CodeSha256` in its output should be the image digest that `docker push` printed (`digest: sha256:...`). That match has not been checked yet. `wait function-updated` returns when the new image is live.
+- The lifecycle rule counts images, not deployments: deploy each image you push, or a second push can expire the image the Lambda is running.
+
+Rollback: run the same `update-function-code` with the previous tag, as long as it is still in ECR.
 
 ### Lambda settings (staging)
 
@@ -312,6 +325,7 @@ The first deployment selected the image in the Lambda console; the `update-funct
 
 Environment variables are the same as in [Environment Variables](#environment-variables), with these values:
 - `ALLOWED_HOSTS` = the Function URL host;
+- `CSRF_TRUSTED_ORIGINS` = `https://` + the Function URL host (needed for the admin login, see below);
 - `CORS_ALLOWED_ORIGINS` = the frontend's origin;
 - `POSTGRES_HOST` = Neon's **pooled** host;
 - `POSTGRES_SSLMODE` and `POSTGRES_CHANNEL_BINDING` = `require`;
@@ -327,7 +341,10 @@ The Lambda does not run migrations. Run them from your machine through Neon's di
 - Each cold start logs `WARNING django.request: Not Found: /`. That is the Web Adapter checking that the app is up: any answer, a 404 included, means "ready".
 - **The staging URL is public and unauthenticated**, like the API itself, and has no concurrency cap: anyone with the URL can spend OpenAI, Voyage AI and ElevenLabs credit. Keep the URL private, and set spending limits on those accounts.
 - Lambda limits a request body to 6 MB, so PDFs larger than that cannot be uploaded through the Function URL (not tested yet).
-- `/admin/` static files (CSS) are not served on Lambda (not tested yet).
+- **Admin.** `/admin/` works on the Function URL, styled.
+  - Create the staff user from your machine: `DJANGO_ENV_FILE=.env.staging python manage.py createsuperuser`. Users are rows in the Neon database, which the Lambda shares.
+  - The login needs `CSRF_TRUSTED_ORIGINS` to contain the `https://` Function URL. The browser sends an `https://` origin, but Django sees the request as plain HTTP from the Web Adapter.
+  - Each CSS/JS file is a separate Lambda request. On the first page load after a quiet period, these parallel requests can start extra environments, so that load can be slow.
 
 ---
 
@@ -459,7 +476,7 @@ Voice is a layer around the same RAG pipeline, not a second pipeline. The backen
 | `DJANGO_LOG_LEVEL` | Optional, default `WARNING`. Log level for the app and third-party libraries (`INFO` also shows which speech-to-text provider answered; `DEBUG` shows rerank scores and is noisy). Django's own `django` logger is always `INFO`, so request errors and their tracebacks are printed even with `DEBUG=False` |
 | `DJANGO_ENV_FILE` | Set in the shell, not in a file. Env file to read **instead of** `.env` (e.g. `.env.staging`); nothing is merged. A file that does not exist stops startup |
 | `ALLOWED_HOSTS` | Comma-separated list of allowed hosts (e.g. `localhost,127.0.0.1`) |
-| `CSRF_TRUSTED_ORIGINS` | Optional, default `http://127.0.0.1:9001`. Only used by the admin login when it is reached through a different origin (e.g. an HTTPS proxy); the API does not check CSRF |
+| `CSRF_TRUSTED_ORIGINS` | Optional, default `http://127.0.0.1:9001`. Only used by the admin login when it is reached through a different origin or through HTTPS that ends before Django (as on Lambda, where it must contain the `https://` Function URL); the API does not check CSRF |
 | `CORS_ALLOWED_ORIGINS` | Optional, comma-separated origins allowed to call the API from a browser (e.g. the Next.js frontend at `http://localhost:3000`); default none |
 | `ELEVENLABS_API_KEY` | Optional. ElevenLabs key for voice input; empty means speech-to-text goes straight to OpenAI |
 | `VOYAGE_RERANK_MODEL` | Optional. Voyage reranker model, e.g. `rerank-3-lite` or `rerank-3`; missing or empty means `rerank-3-lite`. Lets local and prod use different models |

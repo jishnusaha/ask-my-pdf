@@ -268,3 +268,21 @@ first; production gets its own Lambda and Neon project.
   headers.
 - gthread or multiple workers on Lambda.
 - Running `migrate` from inside the Lambda (already ruled out in the plan, D5).
+
+## 2026-11-11 — Static files: WhiteNoise inside the Lambda, collected at build time
+
+`whitenoise.middleware.WhiteNoiseMiddleware` (after `SecurityMiddleware`) serves
+`STATIC_ROOT = BASE_DIR / "staticfiles"`. `collectstatic` runs in the `Dockerfile` with
+dummy settings values. The storage is the default one, not the Manifest storage.
+
+**Why:** only the admin uses static files (the UI is the separate Next.js app), and it
+has one user. WhiteNoise needs one dependency and no AWS resources.
+
+**Rules out, for now:**
+- S3 + CloudFront (`django-storages`): a bucket, a CDN and an upload step for one admin user.
+  Revisit if static files ever serve real users.
+- `CompressedManifestStaticFilesStorage`: a local `DEBUG=False` run without
+  `collectstatic` would fail on the missing manifest. The cost is `max-age=60` instead of
+  long caching.
+- Running `collectstatic` at Lambda start: the filesystem is read-only except `/tmp`, and
+  it would add to every cold start.
