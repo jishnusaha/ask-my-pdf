@@ -26,6 +26,13 @@ RUN --mount=from=ghcr.io/astral-sh/uv:0.9.15,source=/uv,target=/bin/uv \
 # 5. Then the application code.
 COPY . .
 
-# 6. Start the app. The adapter sends requests to port 8080.
+# 6. Copy every app's static files (admin CSS/JS) into /app/staticfiles,
+#    where WhiteNoise serves them. Settings refuse to load without these
+#    values; the dummies exist only for this one command.
+RUN SECRET_KEY=build POSTGRES_DB=x POSTGRES_USER=x POSTGRES_PASSWORD=x \
+    POSTGRES_HOST=x POSTGRES_PORT=5432 \
+    python manage.py collectstatic --noinput
+
+# 7. Start the app. The adapter sends requests to port 8080.
 EXPOSE 8080
 CMD ["gunicorn", "config.wsgi", "--bind", "0.0.0.0:8080", "--workers", "1", "--timeout", "120", "--no-control-socket"]

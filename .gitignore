@@ -17,6 +17,9 @@ wheels/
 # macOS Finder metadata
 .DS_Store
 
+staticfiles/
+
+
 # Claude Code machine-local files (personal permissions, worker run log)
 .claude/settings.local.json
 .claude/worker-ledger.jsonl
