@@ -34,5 +34,8 @@ RUN SECRET_KEY=build POSTGRES_DB=x POSTGRES_USER=x POSTGRES_PASSWORD=x \
     python manage.py collectstatic --noinput
 
 # 7. Start the app. The adapter sends requests to port 8080.
+#    --timeout 0: Lambda freezes the environment between requests, so the
+#    worker cannot send its heartbeat, and after a thaw gunicorn would kill
+#    a healthy worker. Lambda's function timeout (120 s) stops hung requests.
 EXPOSE 8080
-CMD ["gunicorn", "config.wsgi", "--bind", "0.0.0.0:8080", "--workers", "1", "--timeout", "120", "--no-control-socket"]
+CMD ["gunicorn", "config.wsgi", "--bind", "0.0.0.0:8080", "--workers", "1", "--timeout", "0", "--no-control-socket"]
