@@ -286,3 +286,19 @@ has one user. WhiteNoise needs one dependency and no AWS resources.
   long caching.
 - Running `collectstatic` at Lambda start: the filesystem is read-only except `/tmp`, and
   it would add to every cold start.
+
+## 2026-11-23 — gunicorn on Lambda runs with `--timeout 0`
+
+The worker timeout is disabled in the `Dockerfile` `CMD`. Lambda freezes environments
+between requests, so the idle worker cannot refresh its heartbeat. After a freeze longer
+than the timeout, gunicorn killed the healthy worker on the next request, which then
+waited ~5 s for a new one (`WORKER TIMEOUT` → `SIGKILL` in CloudWatch, 2026-11-21).
+
+**Why:** Lambda's function timeout (120 s) already stops hung requests, and more
+thoroughly: it resets the whole environment.
+
+**Rules out:**
+- Any finite `--timeout`: a frozen environment can stay frozen for hours.
+- Treating `Perhaps out of memory?` after a `WORKER TIMEOUT` as a memory problem. gunicorn
+  adds that text to every SIGKILL.
+- Raising Lambda memory or switching worker class to fix this: neither changes the heartbeat check.

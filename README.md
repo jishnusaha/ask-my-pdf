@@ -273,6 +273,7 @@ Browser / frontend
 - Dependencies are installed with `uv sync --locked --no-dev` into `/app/.venv`. `uv` itself and its download cache are only mounted during that step, so they are not part of the image.
 - `python manage.py collectstatic` runs during the build and copies the static files (admin CSS/JS) into `/app/staticfiles`. WhiteNoise serves them from there, because Django serves no static files with `DEBUG=False`. The settings need a secret key and database values to load, so the build passes dummy values to that one command only; `collectstatic` never uses them.
 - gunicorn runs with `--no-control-socket`, because Lambda's filesystem is read-only except `/tmp`.
+- gunicorn also runs with `--timeout 0`, which turns off its worker timeout. Lambda freezes the environment between requests, so the worker cannot send its heartbeat. With a timeout, the next request after a few idle minutes found the worker "timed out": gunicorn killed it and started a new one, which cost about 5 s. Lambda's own function timeout (120 s) still stops requests that hang.
 - `.dockerignore` keeps `.env` and `.env.*` out of the image. On Lambda, every setting comes from the function's environment variables. It also keeps out a local `staticfiles/`, so the image only has the files the build collected.
 
 ### Build and test locally
@@ -313,6 +314,15 @@ aws lambda wait function-updated --function-name ask-my-pdf-staging --region us-
 
 Rollback: run the same `update-function-code` with the previous tag, as long as it is still in ECR.
 
+The Lambda console can deploy too: **Image → Deploy new image → Browse images**, pick the tag, keep the architecture `arm64`. The console stores the image by digest instead of by tag. To see which commit is live:
+
+```bash
+aws lambda get-function --function-name ask-my-pdf-staging --region us-east-1 --query Code.ResolvedImageUri
+aws ecr describe-images --repository-name ask-my-pdf --region us-east-1 --query 'imageDetails[].[imageTags[0],imageDigest]' --output text
+```
+
+Keep the `--query` on `get-function` too: its full output includes the environment variables.
+
 ### Lambda settings (staging)
 
 | Setting | Value |
@@ -339,6 +349,7 @@ The Lambda does not run migrations. Run them from your machine through Neon's di
 
 - **Cold start.** A request that finds no running environment waits for one to start. Measured on staging: about 6.5–7 s in total, of which about 4.9 s is Python and Django loading (Lambda's `Init Duration`). Requests to an environment that is already running ("warm") took about 0.9 s for `GET /chats/api/`. The init time is billed.
 - Each cold start logs `WARNING django.request: Not Found: /`. That is the Web Adapter checking that the app is up: any answer, a 404 included, means "ready".
+- `Handling signal: term` followed by `Worker exiting` in the logs is Lambda shutting down an idle or outdated environment. That is normal.
 - **The staging URL is public and unauthenticated**, like the API itself, and has no concurrency cap: anyone with the URL can spend OpenAI, Voyage AI and ElevenLabs credit. Keep the URL private, and set spending limits on those accounts.
 - Lambda limits a request body to 6 MB, so PDFs larger than that cannot be uploaded through the Function URL (not tested yet).
 - **Admin.** `/admin/` works on the Function URL, styled.
