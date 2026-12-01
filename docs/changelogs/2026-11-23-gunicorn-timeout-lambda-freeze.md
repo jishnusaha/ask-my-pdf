@@ -94,6 +94,9 @@ A request after more than 120 s idle no longer restarts the worker. Signal: no
 request's `Duration` close to a warm one. It held locally. **On Lambda it has not been
 observed yet** (see below).
 
+> **Update 2026-12-01:** it held on Lambda too. See
+> `docs/changelogs/2026-12-01-lambda-thaw-verified.md`.
+
 ## Verification
 
 - **Local reproduction, before the fix** (image `ask-my-pdf:local`, `--timeout 120`,
