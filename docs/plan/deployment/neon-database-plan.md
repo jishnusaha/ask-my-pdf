@@ -269,8 +269,8 @@ about 2–4 minutes per run.
 
 | Step | Command | What it catches |
 |---|---|---|
-| Lint | `uv run ruff check .` | Code errors. **Fix the existing `F401`** (unused `TestCase` import in `chats/tests.py`) first, or CI starts red |
-| Format | `uv run ruff format --check .` | Unformatted code |
+| Lint | `uv run ruff check .` | Code errors. Passes since 2026-12-01: the old `F401` (unused `TestCase` import in `chats/tests.py`) is fixed |
+| Format | `uv run ruff format --check .` | Unformatted code. Passes since 2026-12-01 (5 files reformatted) |
 | Missing migrations | `python manage.py makemigrations --check --dry-run` | A model changed without a migration, which would break production on deploy |
 | Migrations from zero | `python manage.py migrate` against a `pgvector/pgvector:pg16` **service container** | A migration that fails, or that needs the `vector` extension |
 | Tests | `python manage.py test` | Nothing yet (no suite; see `CLAUDE.md`, Tests). Kept for when tests exist. Note `ALLOWED_HOSTS` defaults to `["127.0.0.1"]` (`config/settings.py:37`), while the test client sends `Host: testserver` |

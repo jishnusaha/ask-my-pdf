@@ -4,6 +4,7 @@ import re
 import pypdf
 from io import BytesIO
 
+
 from .types import PageData
 
 # [Page 3]  ->  captures the page number
@@ -48,7 +49,7 @@ def _render_inline(text: str) -> str:
     text = _CITATION_RE.sub(
         lambda m: (
             f'<span class="citation" title="Source: page {m.group(1)}">'
-            f'<span class="citation-icon">\U0001F4C4</span>Page {m.group(1)}</span>'
+            f'<span class="citation-icon">\U0001f4c4</span>Page {m.group(1)}</span>'
         ),
         text,
     )

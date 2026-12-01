@@ -4,15 +4,18 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('chats', '0002_add_content_hash_to_documentchunk'),
+        ("chats", "0002_add_content_hash_to_documentchunk"),
     ]
 
     operations = [
         migrations.AddField(
-            model_name='chatmessage',
-            name='mode',
-            field=models.CharField(choices=[('text', 'Text'), ('voice', 'Voice')], default='text', max_length=5),
+            model_name="chatmessage",
+            name="mode",
+            field=models.CharField(
+                choices=[("text", "Text"), ("voice", "Voice")],
+                default="text",
+                max_length=5,
+            ),
         ),
     ]

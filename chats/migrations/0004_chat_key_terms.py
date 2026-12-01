@@ -4,15 +4,14 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('chats', '0003_chatmessage_mode'),
+        ("chats", "0003_chatmessage_mode"),
     ]
 
     operations = [
         migrations.AddField(
-            model_name='chat',
-            name='key_terms',
+            model_name="chat",
+            name="key_terms",
             field=models.JSONField(blank=True, default=list),
         ),
     ]

@@ -14,16 +14,15 @@ def backfill_content_hashes(apps, schema_editor):
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('chats', '0001_initial'),
+        ("chats", "0001_initial"),
     ]
 
     operations = [
         migrations.AddField(
-            model_name='documentchunk',
-            name='content_hash',
-            field=models.CharField(blank=True, default='', max_length=64),
+            model_name="documentchunk",
+            name="content_hash",
+            field=models.CharField(blank=True, default="", max_length=64),
         ),
         migrations.RunPython(backfill_content_hashes, migrations.RunPython.noop),
     ]

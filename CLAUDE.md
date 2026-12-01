@@ -35,8 +35,8 @@ uv run ruff format .
 python manage.py test
 ```
 
-`uv run ruff check .` currently reports 1 pre-existing `F401` error: the unused
-`TestCase` import in the untouched Django stub `chats/tests.py`.
+`uv run ruff check .` and `uv run ruff format --check .` both pass, clean since
+2026-12-01 (`docs/changelogs/2026-12-01-ruff-cleanup.md`).
 
 ## Architecture
 
@@ -193,7 +193,7 @@ Set up by hand on 2026-11-10 (changelog `docs/changelogs/2026-11-10-lambda-stagi
 
 ### Tests
 
-There is **no test suite**. `chats/tests.py` is the unmodified Django stub, so `python manage.py test` collects zero tests. When writing the first test, note that `ALLOWED_HOSTS` defaults to `["127.0.0.1"]` only: Django's test client sends `Host: testserver` and will be rejected with `DisallowedHost` unless the test overrides the host or `ALLOWED_HOSTS`.
+There is **no test suite**. `chats/tests.py` holds only Django's stub comment and a commented-out `TestCase` import, so `python manage.py test` collects zero tests. When writing the first test, note that `ALLOWED_HOSTS` defaults to `["127.0.0.1"]` only: Django's test client sends `Host: testserver` and will be rejected with `DisallowedHost` unless the test overrides the host or `ALLOWED_HOSTS`.
 
 ### Environment variables
 
