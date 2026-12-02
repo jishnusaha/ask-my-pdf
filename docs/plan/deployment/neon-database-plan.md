@@ -1,7 +1,8 @@
 # Production database plan: Neon Postgres for the AWS Lambda deployment
 
 - **Status:** D1 done; a **staging** Neon project is set up and in use (D2/D3 done for
-  staging, 2026-11-06). Production project, CI and CD not started. See [Progress](#progress).
+  staging, 2026-11-06). CI (D4) done 2026-12-02. Production project and CD not started.
+  See [Progress](#progress).
 - **Written:** 2026-11-05. Code facts checked against `main` @ `9d37456`.
 - **Scope:** the database only: where it is hosted, how Django connects to it from
   Lambda, how local development stays separate, and how migrations run in CI/CD.
@@ -262,10 +263,14 @@ No OpenAI, Voyage or ElevenLabs calls, so no paid API usage.
 
 ### D4 — CI workflow (GitHub Actions, every push and PR)
 
-The repo is on GitHub (`jishnusaha/ask-my-pdf`) and has no `.github/` folder yet.
-Actions minutes are free for public repos and limited for private ones (2,000
-minutes/month on the free plan; *not re-checked this session*). This pipeline needs
-about 2–4 minutes per run.
+**Done 2026-12-02:** `.github/workflows/ci.yml` (commit `50ad5b5`). Its first run passed
+in 37 s. The workflow file and `CLAUDE.md` ("CI") are the reference now, and the table
+below is the original plan. Details: `docs/changelogs/2026-12-02-ci-workflow.md`.
+
+The repo (`jishnusaha/ask-my-pdf`) is public. GitHub's billing page, read 2026-12-01:
+"The use of standard GitHub-hosted runners is free: In public repositories". A private
+repo on the Free plan gets $12 of usage a month. At the page's $0.006 a minute for Linux
+2-core, that is about 2,000 minutes (computed here; the page states the dollar amount).
 
 | Step | Command | What it catches |
 |---|---|---|
@@ -276,12 +281,19 @@ about 2–4 minutes per run.
 | Tests | `python manage.py test` | Nothing yet (no suite; see `CLAUDE.md`, Tests). Kept for when tests exist. Note `ALLOWED_HOSTS` defaults to `["127.0.0.1"]` (`config/settings.py:37`), while the test client sends `Host: testserver` |
 
 CI env uses dummy values (`SECRET_KEY`, `POSTGRES_*` pointing at the service
-container). No real API keys are needed for these steps. *Unverified: that
-`manage.py check`/`migrate` succeed with `OPENAI_API_KEY` and `VOYAGE_API_KEY` unset.
-`chats/services/rag/reranker.py:16` builds `voyageai.Client` at import, and `CLAUDE.md`
-says a missing key does not fail startup. Confirm in the first CI run.*
+container). No real API keys are needed for these steps, but **a dummy `OPENAI_API_KEY`
+is**. This plan originally guessed it was not. `makemigrations`, `migrate` and `test`
+run Django's system checks, which import the views, and the OpenAI clients built at
+import raise `openai.OpenAIError: Missing credentials` without a key. First observed
+2026-11-11; confirmed 2026-12-01 in a clean local run without `.env`. `VOYAGE_API_KEY`
+is not needed: a missing key does not fail startup.
 
-### D5 — CD workflow (push to `main`). Blocked on the Lambda packaging decisions
+### D5 — CD workflow (push to `main`)
+
+*Note 2026-12-02: the packaging decisions are made. Staging runs a container image from
+ECR, deployed with `aws lambda update-function-code` to `$LATEST` (no versions or alias
+yet); see `CLAUDE.md`, Deployment. Steps 1 and 3 below predate that and get rewritten
+when D5 starts.*
 
 Order, after the CI job passes:
 
@@ -402,9 +414,11 @@ From the same analysis. Not database work, but they block or shape the Lambda de
 - Whether Neon's Connect string includes `channel_binding=require` (`require` works).
 - D3 step 4 (reconnect after a suspend with `CONN_HEALTH_CHECKS`) has not been run.
 - `POSTGRES_CONN_MAX_AGE=60` has not been run anywhere (planned for Lambda only).
-- That `manage.py check`/`migrate` run without real API keys (proved in D4).
-- AWS prices (NAT Gateway, public IPv4, RDS, Secrets Manager) and GitHub Actions
-  minute limits. These are from general knowledge and were not checked this session.
+- ~~That `manage.py check`/`migrate` run without real API keys~~: they need a dummy
+  `OPENAI_API_KEY` (see D4, resolved 2026-12-01).
+- AWS prices (NAT Gateway, public IPv4, RDS, Secrets Manager). These are from general
+  knowledge and were not checked this session. (GitHub Actions pricing was checked on
+  2026-12-01; see D4.)
 
 ## Progress
 
@@ -421,8 +435,8 @@ default timezone is `GMT`, so `ALTER DATABASE neondb SET timezone TO 'UTC'` is n
 a pooled connection opened before the change keeps `GMT` until it is recycled. A new
 project also comes with Neon Object Storage (S3-compatible bucket and `AWS_*` keys),
 unused by the app.
-- [ ] D4 — CI workflow
-- [ ] D5 — CD workflow (after the Lambda packaging decisions)
+- [x] D4 — CI workflow: `.github/workflows/ci.yml`, first run passed 2026-12-02
+- [ ] D5 — CD workflow (next)
 
 ## Sources
 

@@ -130,6 +130,7 @@ ask-my-pdf/
 │   └── plan/
 │       ├── deployment/       # Neon + AWS Lambda deployment plan
 │       └── voice-mood/       # voice-mode plan (overview, backend, frontend)
+├── .github/workflows/ci.yml  # CI: lint, format, migration checks and tests on every push
 ├── Dockerfile                # AWS Lambda container image (Web Adapter + gunicorn)
 ├── .dockerignore             # keeps .env files and local caches out of the image
 ├── docker-compose.yml        # local PostgreSQL + pgvector
@@ -254,9 +255,31 @@ The API is at `http://127.0.0.1:9001/chats/api/` (`ALLOWED_HOSTS` defaults to `1
 
 ---
 
+## CI (GitHub Actions)
+
+`.github/workflows/ci.yml` runs on every push to `main` and on every pull request. A fresh Ubuntu machine with an empty Postgres + pgvector database (`pgvector/pgvector:pg16`) runs these commands, in this order, and stops at the first failure:
+
+```bash
+uv sync --locked                                         # exact versions from uv.lock
+uv run ruff check .                                      # lint
+uv run ruff format --check .                             # formatting
+uv run python manage.py makemigrations --check --dry-run # a model change without its migration
+uv run python manage.py migrate                          # every migration, on an empty database
+uv run python manage.py test                             # no tests yet: passes with "NO TESTS RAN"
+```
+
+Run the same commands locally before pushing to catch failures early. `migrate` needs the Docker database running.
+
+- **No real secrets.** CI sets dummy values for `SECRET_KEY`, the `POSTGRES_*` settings (pointing at its own throwaway database) and `OPENAI_API_KEY`. The OpenAI key is fake: Django only needs one to exist, because its startup checks import the views, which create the OpenAI clients. Nothing in CI calls a paid API.
+- **Same versions as the Lambda image:** uv `0.9.15` and Python `3.13`, as in the `Dockerfile`. When you change one, change the other.
+- **Actions are pinned by commit hash**, e.g. `actions/checkout@3d3c42e… # v7.0.1`. Tags like `v7` can be moved to different code, and a commit hash cannot. To update an action, find the release's commit with `git ls-remote --tags https://github.com/actions/checkout <tag>` and replace both the hash and the comment.
+- Results are in the repository's **Actions** tab. Click a run, then the `checks` job, to see every step's output.
+
+---
+
 ## Deployment (AWS Lambda)
 
-Staging runs on AWS Lambda as a container image and uses the Neon staging database. Production (its own Neon project and Lambda) and CI/CD are not set up yet; see `docs/plan/deployment/neon-database-plan.md`.
+Staging runs on AWS Lambda as a container image and uses the Neon staging database. Production (its own Neon project and Lambda) and automatic deployment (CD) are not set up yet, so deploys are manual; see `docs/plan/deployment/neon-database-plan.md`. CI is set up (see above).
 
 ```
 Browser / frontend
@@ -566,7 +589,8 @@ All three `GET` list endpoints are paginated (`limit`/`offset`, 20 per page by d
 - [x] Streaming responses (Server-Sent Events)
 - [x] Voice mode (speech-to-text with fallback, key-term hints, spoken-style answers)
 - [x] AWS Lambda deployment (staging)
-- [ ] CI/CD and a production environment
+- [x] CI (GitHub Actions: lint, format, migration checks, tests)
+- [ ] CD (automatic deploys) and a production environment
 - [ ] Multi-PDF support per chat
 - [ ] User authentication
 - [ ] Export chat history

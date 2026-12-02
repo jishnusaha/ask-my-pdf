@@ -36,7 +36,8 @@ python manage.py test
 ```
 
 `uv run ruff check .` and `uv run ruff format --check .` both pass, clean since
-2026-12-01 (`docs/changelogs/2026-12-01-ruff-cleanup.md`).
+2026-12-01 (`docs/changelogs/2026-12-01-ruff-cleanup.md`). CI runs both on every push to
+`main` and every pull request (see "CI" below).
 
 ## Architecture
 
@@ -151,7 +152,7 @@ Only two prefixes are routed: `/admin/` and `/chats/api/` (`config/urls.py` moun
 
 ### Deployment (AWS Lambda, staging only)
 
-Set up by hand on 2026-11-10 (changelog `docs/changelogs/2026-11-10-lambda-staging-deployment.md`). There is no CI/CD yet (plan steps D4/D5), and no production Lambda or production Neon project yet.
+Set up by hand on 2026-11-10 (changelog `docs/changelogs/2026-11-10-lambda-staging-deployment.md`). CI runs on GitHub Actions since 2026-12-02 (see "CI" below), but there is no CD yet (plan step D5): every deploy is manual. There is no production Lambda or production Neon project yet.
 
 - **Function** `ask-my-pdf-staging`: `us-east-1`, `arm64`, 1024 MB, timeout 120 s, no VPC. Its execution role only allows writing CloudWatch Logs. The **Function URL** has auth `NONE` and invoke mode `RESPONSE_STREAM` (SSE streams through it; verified with the frontend). CORS is **not** configured on the Function URL: Django's `corsheaders` does it, and enabling both would send duplicate CORS headers. There is no API Gateway.
 - **Image**: ECR private repo `ask-my-pdf` with tag immutability. The tag is the git short SHA, so each push needs a new commit. A lifecycle rule keeps the 2 newest images. That rule counts images, not deployments, so pushing two images without deploying them can expire the one the Lambda runs.
@@ -191,6 +192,31 @@ Set up by hand on 2026-11-10 (changelog `docs/changelogs/2026-11-10-lambda-stagi
   - The URL is public and unauthenticated, with no reserved-concurrency cap, so anyone with the URL can spend API credit. The user chose to leave this until authentication is added.
   - The Function URL request limit is 6 MB (AWS docs), so larger PDF uploads will fail. Not tested.
 
+### CI (GitHub Actions)
+
+`.github/workflows/ci.yml`, added 2026-12-02 in `50ad5b5` (changelog `docs/changelogs/2026-12-02-ci-workflow.md`). Its first run (`46860721713`) passed in 37 s.
+
+- **Triggers**: every push to `main` and every `pull_request` (no filter). `permissions: contents: read`, `timeout-minutes: 15`. The repo is public, so GitHub-hosted runner minutes are free.
+- **One job, `checks`**, on `ubuntu-latest`, with a `pgvector/pgvector:pg16` service container: user and password `postgres`, database `ci`, reachable at `localhost:5432`, health-checked with `pg_isready`. The database is empty at the start of every run. Neon and AWS are never touched.
+- **Steps, in order** (the first failure stops the job):
+  1. `actions/checkout` with `persist-credentials: false`;
+  2. `astral-sh/setup-uv` with `version: "0.9.15"` and `python-version: "3.13"`;
+  3. `uv sync --locked` (includes the `dev` group, so ruff);
+  4. `ruff check .`;
+  5. `ruff format --check .`;
+  6. `manage.py makemigrations --check --dry-run`;
+  7. `manage.py migrate`: every migration from zero, including `CreateExtension("vector")`;
+  8. `manage.py test`: 0 tests; Django prints `NO TESTS RAN` and still exits 0.
+- **Env is all dummy values**, and no repository secrets are used: `SECRET_KEY`, the five `POSTGRES_*`, and `OPENAI_API_KEY=ci-dummy-not-a-real-key`.
+  - The OpenAI dummy is required. `makemigrations` and `migrate` run Django's system checks before they start (`requires_system_checks = "__all__"`, `core/management/base.py`), and `test` runs them through its runner. The checks import the URLconf and the views, and the OpenAI clients built at import raise `openai.OpenAIError: Missing credentials` without a key.
+  - `VOYAGE_API_KEY` is not needed. Nothing in CI calls a paid API.
+- **The uv and Python versions must match the `Dockerfile`** (`ghcr.io/astral-sh/uv:0.9.15`, `python:3.13-slim`). Change both together.
+- **Actions are pinned by full commit SHA**, with the release as a comment: `actions/checkout` v7.0.1 (`3d3c42e…`) and `astral-sh/setup-uv` v10.4.0 (`1db35dd…`). A tag can be moved to other code; a SHA cannot (decision log, 2026-12-02). Updating is manual:
+  - pick the release;
+  - look up its commit with `git ls-remote --tags https://github.com/<owner>/<repo> <tag>` (if two lines are printed, the one ending in `^{}` is the commit);
+  - replace the SHA and the comment.
+- **Not in CI**: building the Docker image, `manage.py check --deploy`, and anything against Neon or AWS. Those belong to CD (plan step D5).
+
 ### Tests
 
 There is **no test suite**. `chats/tests.py` holds only Django's stub comment and a commented-out `TestCase` import, so `python manage.py test` collects zero tests. When writing the first test, note that `ALLOWED_HOSTS` defaults to `["127.0.0.1"]` only: Django's test client sends `Host: testserver` and will be rejected with `DisallowedHost` unless the test overrides the host or `ALLOWED_HOSTS`.
@@ -205,4 +231,4 @@ Optional: `DEBUG` (default `False`), `ALLOWED_HOSTS` (default `127.0.0.1`), `CSR
 
 ---
 
-*Last reviewed 2026-11-05 against `main` @ `8a93507`; the reranker parts against `448cea8` plus `docs/changelogs/2026-11-05-voyage-reranker-cleanup.md`; the database settings and Neon staging against `9d37456` plus `docs/changelogs/2026-11-06-neon-staging-database.md`; logging, the `Dockerfile` and the Lambda deployment against `e516b5c` plus `docs/changelogs/2026-11-10-lambda-staging-deployment.md` (the AWS setup was observed in the console and CLI output, not read from code); static files, WhiteNoise and the admin on Lambda against `fabad81` plus `docs/changelogs/2026-11-11-admin-static-files-whitenoise.md`; the gunicorn timeout against `3592fa9` plus `docs/changelogs/2026-11-23-gunicorn-timeout-lambda-freeze.md`, and its effect on Lambda against `docs/changelogs/2026-12-01-lambda-thaw-verified.md`. Each section was verified by running it when that part was built; the commands and results are in `docs/changelogs/`. Not verified against real services: the ASGI buffering claim (read from `django/http/response.py`); that OpenAI `gpt-transcribe` accepts and uses the `keywords[]` fields; the real ElevenLabs out-of-credits error body; how well the LLM removes fillers in voice mode; a real `webm`/`mp4` browser recording; a live Voyage rerank call (the reranker was exercised with a mocked client only) and whether `RERANK_THRESHOLD = 0.5` suits its scores; on Lambda, a PDF upload, the 6 MB request limit, voice transcription, and how many environments the parallel static file requests of one admin page start.*
+*Last reviewed 2026-11-05 against `main` @ `8a93507`; the reranker parts against `448cea8` plus `docs/changelogs/2026-11-05-voyage-reranker-cleanup.md`; the database settings and Neon staging against `9d37456` plus `docs/changelogs/2026-11-06-neon-staging-database.md`; logging, the `Dockerfile` and the Lambda deployment against `e516b5c` plus `docs/changelogs/2026-11-10-lambda-staging-deployment.md` (the AWS setup was observed in the console and CLI output, not read from code); static files, WhiteNoise and the admin on Lambda against `fabad81` plus `docs/changelogs/2026-11-11-admin-static-files-whitenoise.md`; the gunicorn timeout against `3592fa9` plus `docs/changelogs/2026-11-23-gunicorn-timeout-lambda-freeze.md`, and its effect on Lambda against `docs/changelogs/2026-12-01-lambda-thaw-verified.md`; CI against `50ad5b5` plus `docs/changelogs/2026-12-02-ci-workflow.md`. Each section was verified by running it when that part was built; the commands and results are in `docs/changelogs/`. Not verified against real services: the ASGI buffering claim (read from `django/http/response.py`); that OpenAI `gpt-transcribe` accepts and uses the `keywords[]` fields; the real ElevenLabs out-of-credits error body; how well the LLM removes fillers in voice mode; a real `webm`/`mp4` browser recording; a live Voyage rerank call (the reranker was exercised with a mocked client only) and whether `RERANK_THRESHOLD = 0.5` suits its scores; on Lambda, a PDF upload, the 6 MB request limit, voice transcription, and how many environments the parallel static file requests of one admin page start.*

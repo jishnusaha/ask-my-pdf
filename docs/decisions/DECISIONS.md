@@ -302,3 +302,26 @@ thoroughly: it resets the whole environment.
 - Treating `Perhaps out of memory?` after a `WORKER TIMEOUT` as a memory problem. gunicorn
   adds that text to every SIGKILL.
 - Raising Lambda memory or switching worker class to fix this: neither changes the heartbeat check.
+
+## 2026-12-02 — CI on GitHub Actions: real pgvector database, dummy keys, actions pinned by SHA
+
+`.github/workflows/ci.yml`: one job on every push to `main` and every pull request.
+- It checks lint, formatting and missing migrations, runs `migrate` on an empty
+  `pgvector/pgvector:pg16` service container, then runs `test`.
+- The env holds dummy values only, including `OPENAI_API_KEY`, which Django's system
+  checks need to import the views.
+- uv `0.9.15` and Python `3.13` match the `Dockerfile`.
+- Third-party actions are pinned by full commit SHA, with the release as a comment.
+
+**Why:**
+- Migrations from zero catch a broken migration before it reaches Neon. Only Postgres
+  with pgvector can run `0001_initial`'s `CreateExtension("vector")`.
+- A tag can be moved to other code by anyone who gains write access to the action's
+  repo (`tj-actions/changed-files`, March 2025, CVE-2025-30066); a SHA cannot. The CD
+  workflow will hold AWS deploy rights, so the habit starts here.
+
+**Rules out:**
+- Referencing actions by tag or branch (`@v7`, `@main`).
+- SQLite, or skipping `migrate`, in CI.
+- Real API keys or repository secrets in the CI job. CI calls no paid API.
+- CI and the Lambda image on different uv or Python versions.
