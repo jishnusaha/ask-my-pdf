@@ -1,8 +1,8 @@
 # Production database plan: Neon Postgres for the AWS Lambda deployment
 
 - **Status:** D1 done; a **staging** Neon project is set up and in use (D2/D3 done for
-  staging, 2026-11-06). CI (D4) done 2026-12-02. Production project and CD not started.
-  See [Progress](#progress).
+  staging, 2026-11-06). CI (D4) done 2026-12-02. CD (D5) done for staging 2026-12-08.
+  Production project not started. See [Progress](#progress).
 - **Written:** 2026-11-05. Code facts checked against `main` @ `9d37456`.
 - **Scope:** the database only: where it is hosted, how Django connects to it from
   Lambda, how local development stays separate, and how migrations run in CI/CD.
@@ -290,30 +290,45 @@ is not needed: a missing key does not fail startup.
 
 ### D5 — CD workflow (push to `main`)
 
-*Note 2026-12-02: the packaging decisions are made. Staging runs a container image from
-ECR, deployed with `aws lambda update-function-code` to `$LATEST` (no versions or alias
-yet); see `CLAUDE.md`, Deployment. Steps 1 and 3 below predate that and get rewritten
-when D5 starts.*
+**Done for staging 2026-12-08:** job `deploy-staging` in `.github/workflows/ci.yml`
+(commit `bd9f979`). First run `48085206231` passed; a re-run and a manual rollback were
+practised the same day. The workflow file and `CLAUDE.md` ("CI/CD") are the reference;
+details are in `docs/changelogs/2026-12-08-cd-staging.md`. Production is not done (see
+the end of this section).
 
-Order, after the CI job passes:
+Order as built, after the `checks` job passes on a push to `main`:
 
-1. **Build** the Lambda package for Linux (format to be decided with the packaging work).
-2. **Migrate Neon:** with the `POSTGRES_*` values from GitHub Secrets and `POSTGRES_HOST`
-   = the **direct** host, run `python manage.py migrate --plan` (so the log shows what
-   will run), then `python manage.py migrate`. If this fails, the job stops and the new
-   code never goes live.
-3. **Deploy** the new code: publish a Lambda version and move the alias. The Lambda's env
-   has `POSTGRES_HOST` = the **pooled** host, `POSTGRES_SSLMODE=require` and
-   `POSTGRES_CONN_MAX_AGE=60`.
+1. **Build** the container image on an ARM runner (`ubuntu-24.04-arm`). Tag it with the
+   first 7 characters of the commit SHA and push it to ECR. If the tag is already there
+   (a re-run), skip the build and reuse the image.
+2. **Migrate Neon:** `docker run` the new image with `python manage.py migrate`, through
+   the **direct** host. The four database secrets come from the GitHub environment
+   `staging`. If this fails, the job stops and the new code never goes live.
+   - *Changed from the original plan:* no `migrate --plan` step. `migrate` prints what
+     it applies.
+3. **Deploy:** `aws lambda update-function-code` to `$LATEST`, then
+   `aws lambda wait function-updated`. The Lambda's own env (pooled host,
+   `POSTGRES_SSLMODE=require`, `POSTGRES_CONN_MAX_AGE=60`, app secrets) is set in the
+   console and never touched by CD.
+   - *Changed from the original plan:* no Lambda versions or alias.
 4. **Smoke test:** `GET /chats/api/` must return 200. It only reads the database (no
    paid API calls) and proves the Lambda can reach Neon.
 
-Workflow rules:
+Workflow rules, as built:
 
-- `concurrency: production-deploy` without cancelling in-progress runs, so two merges
-  can never run `migrate` against Neon at the same time (Django takes no migration lock).
-- AWS access through **GitHub OIDC and an IAM role**. Short-lived credentials, no stored
-  AWS access keys.
+- `concurrency: deploy-staging` without cancelling in-progress runs, so two merges can
+  never run `migrate` against Neon at the same time (Django takes no migration lock).
+- AWS access through **GitHub OIDC and the IAM role** `ask-my-pdf-staging-github-deploy`:
+  - short-lived credentials, no stored AWS access keys;
+  - the trust policy accepts only `sub = repo:jishnusaha/ask-my-pdf:environment:staging`;
+  - the GitHub environment `staging` accepts only `main`.
+
+**For production** (not started):
+- its own Neon project, Lambda, IAM role (trust `sub` on `environment:production`) and
+  GitHub environment `production`, with a required reviewer;
+- automatic rollback (README plans list);
+- decide whether the deploy role may keep `lambda:GetFunctionConfiguration`, whose
+  response includes the Lambda's environment variables.
 
 **Rejected ways to run migrations:**
 
@@ -356,13 +371,20 @@ everywhere, so they are no longer a risk. The rule is for new ones:
 
 ## 9. Where each secret lives
 
-| Value | Laptop `.env` | GitHub Secrets | Lambda env |
+*Updated 2026-12-08 for CD on staging. GitHub holds only what the deploy itself needs.
+The Lambda's settings stay in the Lambda console, and CD's role cannot change them
+(decision log, 2026-12-08). The original plan had GitHub write the pooled credentials
+and API keys into the Lambda config at every deploy.*
+
+| Value | Laptop `.env` | GitHub (environment `staging` secrets) | Lambda env |
 |---|---|---|---|
 | Local Docker `POSTGRES_*` | Yes | — | — |
-| Neon **direct** host + credentials | **No** | Yes (migrate step) | — |
-| Neon **pooled** host + credentials | **No** | Yes (written to the Lambda config at deploy) | Yes |
-| Production `SECRET_KEY` | No (keep the local one) | Yes | Yes |
-| `OPENAI_API_KEY`, `VOYAGE_API_KEY`, `ELEVENLABS_API_KEY` | Yes (as now) | Yes | Yes |
+| Neon **direct** host + database, user, password | **No** | Yes (migrate step only) | — |
+| Neon **pooled** host + credentials | **No** | **No** | Yes (set in the console) |
+| Production/staging `SECRET_KEY` | No (keep the local one) | **No** | Yes |
+| `OPENAI_API_KEY`, `VOYAGE_API_KEY`, `ELEVENLABS_API_KEY` | Yes (as now) | **No** | Yes |
+| AWS account ID | — | Yes (builds the role ARN and the registry) | — |
+| Function URL | — | Yes (smoke test only) | — |
 
 Plain Lambda env vars or **SSM Parameter Store** standard parameters are free.
 **Avoid Secrets Manager**, which charges per secret per month (about $0.40, *not
@@ -372,7 +394,7 @@ re-checked*). Never commit any of these values or put them in docs or changelogs
 
 | What broke | How to recover |
 |---|---|
-| New code is bad | Point the Lambda alias back to the previous version (seconds). The schema is still compatible because of section 8 |
+| New code is bad | Deploy the previous image by hand: Lambda console **Image → Deploy new image**, or `update-function-code` with the previous tag. Find that tag in GitHub's Deployments list for `staging` or in ECR. The schema is still compatible because of section 8. There is no alias (D5). Practised on staging 2026-12-08 in the console: to `3592fa9`, then back to `bd9f979` |
 | A migration damaged data | Neon can restore to any point in the **last 6 hours**. Take the 1 manual snapshot before a risky migration |
 | The migration itself must be undone | `python manage.py migrate chats <previous_migration>` against the **direct** host. Rarely needed if section 8 is followed |
 
@@ -436,7 +458,8 @@ a pooled connection opened before the change keeps `GMT` until it is recycled. A
 project also comes with Neon Object Storage (S3-compatible bucket and `AWS_*` keys),
 unused by the app.
 - [x] D4 — CI workflow: `.github/workflows/ci.yml`, first run passed 2026-12-02
-- [ ] D5 — CD workflow (next)
+- [x] D5 — CD workflow, **staging**: job `deploy-staging`, first run passed 2026-12-08;
+  re-run and manual rollback practised. Production: not yet
 
 ## Sources
 

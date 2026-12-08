@@ -36,12 +36,13 @@ python manage.py test
 ```
 
 `uv run ruff check .` and `uv run ruff format --check .` both pass, clean since
-2026-12-01 (`docs/changelogs/2026-12-01-ruff-cleanup.md`). CI runs both on every push to
-`main` and every pull request (see "CI" below).
+2026-12-01 (`docs/changelogs/2026-12-01-ruff-cleanup.md`). CI runs both on every pull
+request and on every push to `main` except pushes that only change `**.md` or `docs/**`
+files (see "CI/CD" below).
 
 ## Architecture
 
-Backend-only Django project: a DRF API under `chats/api/` over a RAG pipeline implemented as a service layer, plus a speech-to-text service (`chats/services/voice/`) for voice mode. The UI is the separate Next.js app `ask-my-pdf-frontend` (its own repo, checked out at `../ask-my-pdf-frontend`). Voice-mode plan: `docs/plan/voice-mood/` (backend steps B1–B8 are built; see its Progress list). Staging runs on AWS Lambda as a container image (see "Deployment" below); deployment plan: `docs/plan/deployment/neon-database-plan.md`.
+Backend-only Django project: a DRF API under `chats/api/` over a RAG pipeline implemented as a service layer, plus a speech-to-text service (`chats/services/voice/`) for voice mode. The UI is the separate Next.js app `ask-my-pdf-frontend` (its own repo, checked out at `../ask-my-pdf-frontend`). Voice-mode plan: `docs/plan/voice-mood/` (backend steps B1–B8 are built; see its Progress list). Staging runs on AWS Lambda as a container image, deployed by CD after CI passes on a push to `main` (see "Deployment" and "CI/CD" below); deployment plan: `docs/plan/deployment/neon-database-plan.md`.
 
 **Data flow — PDF ingestion (API):**
 `ChatListCreateAPIView.create` → `serializer.save()` → **`ChatCreateSerializer.create`** does the real work: `parser.extract_text_by_page` → `embedder.chunk_pages` (also computes the SHA-256 `content_hash`) → `embedder.embed_chunks` → `key_terms.extract_key_terms(title, first 3 pages)` (one more LLM call, outside the transaction; `[]` on any failure, never fails the upload) → `ingestor.ingest_chunks(title, chunks, key_terms)` (atomic DB write). The view itself only re-serializes the result with `ChatSerializer` and returns 201.
@@ -114,7 +115,8 @@ PostgreSQL with the `pgvector` extension is required — SQLite is not supported
 
 `docker-compose.yml` publishes `${POSTGRES_PORT}:5432` with no fallback — the port comes entirely from `.env`. This project uses **9002** by convention (README example and the running container).
 
-**Staging on Neon.** A separate Neon project (`ask-my-pdf-staging`, Postgres 16) is the staging database; production will be another Neon project (`docs/plan/deployment/neon-database-plan.md`). Any `manage.py` command uses it with `DJANGO_ENV_FILE=.env.staging` in front. That file holds the **pooled** host (contains `-pooler`). Migrations go through the **direct** host (the same name without `-pooler`) by putting `POSTGRES_HOST=<direct host>` in front of the command; shell variables win over the file because `read_env` never overwrites. Neon's default database timezone is `GMT`; staging was set to `UTC` (`ALTER DATABASE neondb SET timezone TO 'UTC'`) so Django never sends `SET TIME ZONE` through the pooler. A new Neon database needs the same step. The Neon project also comes with an S3-compatible bucket (Neon Object Storage, `AWS_*` / `S3_BUCKET` values); the app does not use it.
+**Staging on Neon.** A separate Neon project (`ask-my-pdf-staging`, Postgres 16) is the staging database; production will be another Neon project (`docs/plan/deployment/neon-database-plan.md`). Any `manage.py` command uses it with `DJANGO_ENV_FILE=.env.staging` in front. That file holds the **pooled** host (contains `-pooler`). Migrations go through the **direct** host (the same name without `-pooler`) by putting `POSTGRES_HOST=<direct host>` in front of the command; shell variables win over the file because `read_env` never overwrites. CD also
+runs `migrate` on staging through the direct host, before every deploy (see "CI/CD"). Neon's default database timezone is `GMT`; staging was set to `UTC` (`ALTER DATABASE neondb SET timezone TO 'UTC'`) so Django never sends `SET TIME ZONE` through the pooler. A new Neon database needs the same step. The Neon project also comes with an S3-compatible bucket (Neon Object Storage, `AWS_*` / `S3_BUCKET` values); the app does not use it.
 
 Connection settings in `DATABASES["default"]` beyond the five `POSTGRES_*` values: `OPTIONS.sslmode` and `OPTIONS.channel_binding` (env, default `prefer`), `CONN_MAX_AGE` (env, default `0`), and two that are always on: `CONN_HEALTH_CHECKS = True` (Neon closes every connection when the compute suspends) and `DISABLE_SERVER_SIDE_CURSORS = True` (the pooler is PgBouncer in transaction mode; nothing uses `.iterator()` today).
 
@@ -152,10 +154,12 @@ Only two prefixes are routed: `/admin/` and `/chats/api/` (`config/urls.py` moun
 
 ### Deployment (AWS Lambda, staging only)
 
-Set up by hand on 2026-11-10 (changelog `docs/changelogs/2026-11-10-lambda-staging-deployment.md`). CI runs on GitHub Actions since 2026-12-02 (see "CI" below), but there is no CD yet (plan step D5): every deploy is manual. There is no production Lambda or production Neon project yet.
+Set up by hand on 2026-11-10 (changelog `docs/changelogs/2026-11-10-lambda-staging-deployment.md`). Since 2026-12-08 CD deploys it: every push to `main` that passes CI builds the image, migrates the staging database and switches the Lambda (see "CI/CD" below; changelog `docs/changelogs/2026-12-08-cd-staging.md`). Deploying by hand still works and is the rollback path. There is no production Lambda or production Neon project yet.
 
 - **Function** `ask-my-pdf-staging`: `us-east-1`, `arm64`, 1024 MB, timeout 120 s, no VPC. Its execution role only allows writing CloudWatch Logs. The **Function URL** has auth `NONE` and invoke mode `RESPONSE_STREAM` (SSE streams through it; verified with the frontend). CORS is **not** configured on the Function URL: Django's `corsheaders` does it, and enabling both would send duplicate CORS headers. There is no API Gateway.
-- **Image**: ECR private repo `ask-my-pdf` with tag immutability. The tag is the git short SHA, so each push needs a new commit. A lifecycle rule keeps the 2 newest images. That rule counts images, not deployments, so pushing two images without deploying them can expire the one the Lambda runs.
+- **Image**: ECR private repo `ask-my-pdf` with tag immutability. The tag is the commit's short SHA (in CD: the first 7 characters of `GITHUB_SHA`), so each new image needs a new commit.
+  - **Lifecycle rule** (since 2026-12-07): "Keep only the 10 newest images", `tagStatus: any`, `imageCountMoreThan 10`. It counts images, not deployments, so 10 newer pushes expire an image even if the Lambda still runs it.
+  - The rule before it applied to untagged images only and never expired anything. Earlier docs said it kept the 2 newest; that was wrong. On 2026-12-08 ECR held 4 images: `e516b5c`, `fabad81`, `3592fa9`, `bd9f979`.
 - **`Dockerfile`**:
   - Base `python:3.13-slim`.
   - AWS Lambda Web Adapter 1.1.0 copied to `/opt/extensions/lambda-adapter`. It turns Lambda events into HTTP requests to port 8080; `AWS_LWA_INVOKE_MODE=response_stream` makes it stream the response.
@@ -176,8 +180,8 @@ Set up by hand on 2026-11-10 (changelog `docs/changelogs/2026-11-10-lambda-stagi
   - `OPENAI_API_KEY`, `VOYAGE_API_KEY`, `ELEVENLABS_API_KEY`, `VOYAGE_RERANK_MODEL`.
 
   Do **not** add `LANGCHAIN_*`: `LANGCHAIN_TRACING_V2=true` makes the installed `langsmith` package send prompts, PDF text and questions to LangSmith.
-- **Migrations are not run by the Lambda.** Run them from the laptop through the direct host (see "Staging on Neon").
-- **Deploying a new image**: commit, build with the new short SHA as tag, `docker push`, then `aws lambda update-function-code --function-name ask-my-pdf-staging --image-uri <registry>/ask-my-pdf:<sha> --query '{Status:LastUpdateStatus,CodeSha256:CodeSha256}'` and `aws lambda wait function-updated --function-name ask-my-pdf-staging`. Keep the `--query`: without it the command prints the whole function configuration, **every environment variable in plain text** (secret key, database password, API keys). Lambda resolves the tag to the image digest at update time. First used 2026-11-11 for `fabad81`. The console's **Image → Deploy new image** does the same and is fine for manual deploys. It stores the image by digest (`ask-my-pdf@sha256:...`), not by tag, so to see which commit is live, compare `aws lambda get-function --function-name ask-my-pdf-staging --query Code.ResolvedImageUri` with `aws ecr describe-images --repository-name ask-my-pdf --query 'imageDetails[].[imageTags[0],imageDigest]' --output text`. Never run `get-function` without `--query` either: its `Configuration` includes the environment variables. The lifecycle rule does not expire images immediately: about 3 h after the third push (2026-11-23), all three images were still in ECR.
+- **Migrations are not run by the Lambda.** CD runs them inside the new image before the switch (see "CI/CD"). By hand: from the laptop through the direct host (see "Staging on Neon").
+- **Deploying by hand** (a rollback, or when CD cannot run). A manual deploy is not recorded in GitHub's Deployments list, and the next CD run deploys over it. Do not push an image by hand for a commit that CD will deploy: CD finds the tag, skips its build, and deploys the laptop image, untracked files included. Rolled back by hand once, as a drill, on 2026-12-08: console to `3592fa9`, then back to `bd9f979`. The steps: commit, build with the new short SHA as tag, `docker push`, then `aws lambda update-function-code --function-name ask-my-pdf-staging --image-uri <registry>/ask-my-pdf:<sha> --query '{Status:LastUpdateStatus,CodeSha256:CodeSha256}'` and `aws lambda wait function-updated --function-name ask-my-pdf-staging`. Keep the `--query`: without it the command prints the whole function configuration, **every environment variable in plain text** (secret key, database password, API keys). Lambda resolves the tag to the image digest at update time. First used 2026-11-11 for `fabad81`. The console's **Image → Deploy new image** does the same and is fine for manual deploys. It stores the image by digest (`ask-my-pdf@sha256:...`), not by tag, so to see which commit is live, compare `aws lambda get-function --function-name ask-my-pdf-staging --query Code.ResolvedImageUri` with `aws ecr describe-images --repository-name ask-my-pdf --query 'imageDetails[].[imageTags[0],imageDigest]' --output text`. Never run `get-function` without `--query` either: its `Configuration` includes the environment variables. `CodeSha256` is the image digest without the `sha256:` prefix (checked 2026-12-08).
 - **Static files (admin CSS/JS)** are served by WhiteNoise from inside the Lambda: `whitenoise.middleware.WhiteNoiseMiddleware` right after `SecurityMiddleware` (`CorsMiddleware` stays first), serving `STATIC_ROOT = BASE_DIR / "staticfiles"`. There is no S3 or CDN. Every static file is its own Lambda request, and the browser loads them in parallel. Lambda gives each environment one request at a time, so the first admin page after a quiet period can start several environments, each with its own cold start. Not measured. With `DEBUG=False` WhiteNoise reads `STATIC_ROOT` once at startup and sends `Cache-Control: max-age=60, public` (`whitenoise/middleware.py`: `max_age = 0` if `DEBUG`, else `60`). The default storage is used, not the hashed `CompressedManifestStaticFilesStorage`, so filenames carry no hash and cannot be cached for longer. With `DEBUG=True` (local) it serves straight from the apps' `static/` folders (`use_finders = settings.DEBUG`), so no local `collectstatic` is needed. Only a `DEBUG=False` run without a `staticfiles/` folder prints `UserWarning: No directory at: .../staticfiles/` (`whitenoise/base.py` `add_files`); it then serves no static files.
 - **Admin**: the staging superuser was created from the laptop (`DJANGO_ENV_FILE=.env.staging python manage.py createsuperuser`), since users are rows in the shared Neon database. Login on the Function URL depends on `CSRF_TRUSTED_ORIGINS`. The Web Adapter talks plain HTTP to gunicorn and no `SECURE_PROXY_SSL_HEADER` is set, so `request.is_secure()` is false. Django's `CsrfViewMiddleware._origin_verified` therefore expects `http://<host>`, while the browser sends `Origin: https://<host>`, and the only other way to pass is an exact match in `CSRF_TRUSTED_ORIGINS`. Login worked on 2026-11-11 (user's report); the console value itself was not read.
 - **Cold start.** The Web Adapter polls `GET /` until it gets any status from 100 to 499. That request is a 404, so every cold start logs `WARNING django.request: Not Found: /`, which is harmless. It is also the first request Django handles, so it is when the URLconf and the views (LangChain, OpenAI, Voyage, ElevenLabs, pypdf) get imported. That import time therefore counts as Lambda init. Measured 2026-11-10 with `GET /chats/api/` from the developer's laptop:
@@ -192,12 +196,22 @@ Set up by hand on 2026-11-10 (changelog `docs/changelogs/2026-11-10-lambda-stagi
   - The URL is public and unauthenticated, with no reserved-concurrency cap, so anyone with the URL can spend API credit. The user chose to leave this until authentication is added.
   - The Function URL request limit is 6 MB (AWS docs), so larger PDF uploads will fail. Not tested.
 
-### CI (GitHub Actions)
+### CI/CD (GitHub Actions)
 
-`.github/workflows/ci.yml`, added 2026-12-02 in `50ad5b5` (changelog `docs/changelogs/2026-12-02-ci-workflow.md`). Its first run (`46860721713`) passed in 37 s.
+`.github/workflows/ci.yml`, workflow `CI/CD`, two jobs:
+- **`checks` (CI)**: added 2026-12-02 in `50ad5b5` (changelog `docs/changelogs/2026-12-02-ci-workflow.md`). Its first run (`46860721713`) passed in 37 s.
+- **`deploy-staging` (CD)**: added 2026-12-08 in `bd9f979` (changelog `docs/changelogs/2026-12-08-cd-staging.md`). Its first run (`48085206231`) passed in 1 min 52 s.
 
-- **Triggers**: every push to `main` and every `pull_request` (no filter). `permissions: contents: read`, `timeout-minutes: 15`. The repo is public, so GitHub-hosted runner minutes are free.
-- **One job, `checks`**, on `ubuntu-latest`, with a `pgvector/pgvector:pg16` service container: user and password `postgres`, database `ci`, reachable at `localhost:5432`, health-checked with `pg_isready`. The database is empty at the start of every run. Neon and AWS are never touched.
+- **Triggers**:
+  - every `pull_request`, with no filter;
+  - every push to `main`, except pushes whose changed files **all** match `**.md` or `docs/**` (`paths-ignore`, on `push` only).
+
+  The filter is deliberately not on `pull_request`. A workflow skipped by a path filter leaves its required status checks pending, which would block a docs-only PR once branch protection requires `checks`.
+- Workflow-level `permissions: contents: read`. The repo is public, so GitHub-hosted runner minutes are free.
+
+#### Job `checks`
+
+- **On `ubuntu-latest`**, `timeout-minutes: 15`, with a `pgvector/pgvector:pg16` service container: user and password `postgres`, database `ci`, reachable at `localhost:5432`, health-checked with `pg_isready`. The database is empty at the start of every run. Neon and AWS are never touched.
 - **Steps, in order** (the first failure stops the job):
   1. `actions/checkout` with `persist-credentials: false`;
   2. `astral-sh/setup-uv` with `version: "0.9.15"` and `python-version: "3.13"`;
@@ -211,11 +225,69 @@ Set up by hand on 2026-11-10 (changelog `docs/changelogs/2026-11-10-lambda-stagi
   - The OpenAI dummy is required. `makemigrations` and `migrate` run Django's system checks before they start (`requires_system_checks = "__all__"`, `core/management/base.py`), and `test` runs them through its runner. The checks import the URLconf and the views, and the OpenAI clients built at import raise `openai.OpenAIError: Missing credentials` without a key.
   - `VOYAGE_API_KEY` is not needed. Nothing in CI calls a paid API.
 - **The uv and Python versions must match the `Dockerfile`** (`ghcr.io/astral-sh/uv:0.9.15`, `python:3.13-slim`). Change both together.
-- **Actions are pinned by full commit SHA**, with the release as a comment: `actions/checkout` v7.0.1 (`3d3c42e…`) and `astral-sh/setup-uv` v10.4.0 (`1db35dd…`). A tag can be moved to other code; a SHA cannot (decision log, 2026-12-02). Updating is manual:
+- **Not in `checks`**: building the Docker image (only `deploy-staging` builds it, so a broken `Dockerfile` shows up after the push to `main`, and fails the deploy before the switch), `manage.py check --deploy`, and anything against Neon or AWS.
+
+#### Job `deploy-staging`
+
+- **When it runs.** `needs: checks` and `if: github.event_name == 'push' && github.ref == 'refs/heads/main'`. On pull request runs it shows as skipped. Merging a PR is a push to `main`, so it starts a new run: `checks` again, then the deploy.
+- **Runner.** `ubuntu-24.04-arm` (free for public repos), so the `linux/arm64` image builds natively. `timeout-minutes: 20`.
+- **Three locks.** All three must pass before the job gets AWS credentials:
+  1. the `if:` above;
+  2. GitHub **environment `staging`** (repository settings): deployment branches limited to `main`, no required reviewers, no `url` (it would publish the Function URL on the public Deployments page);
+  3. the AWS role's trust policy (below).
+
+  The job's own `permissions` (`contents: read`, `id-token: write`) replace the workflow-level block for this job. `checks` has no `id-token`, so CI can never obtain an OIDC token.
+- **AWS access.** Role `ask-my-pdf-staging-github-deploy`, created 2026-12-07 in the console; maximum session 1 h.
+  - **Trust policy:** `sts:AssumeRoleWithWebIdentity` from the OIDC provider `token.actions.githubusercontent.com`, with `StringEquals` on `aud = sts.amazonaws.com` and `sub = repo:jishnusaha/ask-my-pdf:environment:staging`.
+  - **Its only policy,** inline `staging-deploy-permissions`:
+    - `ecr:GetAuthorizationToken` on `*`;
+    - on repository `ask-my-pdf`: `DescribeImages`, `BatchCheckLayerAvailability`, `InitiateLayerUpload`, `UploadLayerPart`, `CompleteLayerUpload`, `PutImage`, `BatchGetImage`, `GetDownloadUrlForLayer`;
+    - on function `ask-my-pdf-staging`: `lambda:UpdateFunctionCode` and `lambda:GetFunctionConfiguration`.
+  - **No `UpdateFunctionConfiguration`.** CD cannot change the Lambda's settings; those stay in the console (decision log, 2026-12-08).
+  - **But it can read the Lambda's secrets.** `GetFunctionConfiguration` (needed by `wait function-updated`) returns the Lambda's environment variables, secrets included. So any step in a `staging` deploy run could read them.
+- **Secrets** (environment `staging`, names only): `AWS_ACCOUNT_ID`, `NEON_DIRECT_HOST`, `NEON_DB_NAME`, `NEON_DB_USER`, `NEON_DB_PASSWORD`, `STAGING_FUNCTION_URL` (stored with a trailing `/`). There are no repository-level secrets. The Lambda's own settings and app secrets are not in GitHub.
+- **One deploy at a time.** `concurrency: group: deploy-staging, cancel-in-progress: false`: a running deploy is never cancelled. A newer pending deploy replaces an older pending one. `checks` jobs still run in parallel.
+- **Shell.** `defaults.run.shell: bash` makes every `run:` step `bash --noprofile --norc -eo pipefail`. `pipefail` matters for the ECR login pipe.
+- **Steps, in order:**
+  1. checkout (`persist-credentials: false`);
+  2. `aws-actions/configure-aws-credentials` (role above, `role-session-name: ask-my-pdf-staging-deploy`, `mask-aws-account-id: true`);
+  3. ECR login (`aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"`);
+  4. `TAG` and `IMAGE` written to `$GITHUB_ENV`;
+  5. `aws ecr describe-images` for the tag → step output `exists`:
+     - `true` when the image is found;
+     - `false` on `ImageNotFoundException`;
+     - any other error fails the job;
+  6. only if `exists == 'false'`: `docker buildx build --platform linux/arm64 --provenance=false`, then `docker push`;
+  7. `docker run --rm ... "$IMAGE" python manage.py migrate`:
+     - the Neon **direct**-host secrets are in this step's `env` only;
+     - `POSTGRES_PORT=5432`, `POSTGRES_SSLMODE=require`, `POSTGRES_CHANNEL_BINDING=require`;
+     - dummy `SECRET_KEY` and `OPENAI_API_KEY`;
+  8. `aws lambda update-function-code` (with the `--query`), then `aws lambda wait function-updated`;
+  9. smoke test: `curl -s` on `GET <Function URL>/chats/api/` must return `200`. It is cheap: it only reads the database.
+- **What a failure leaves behind.**
+  - A failure before step 8 leaves the old image serving.
+  - A failure in step 9 leaves the new image live. Rollback is by hand (see "Deploying by hand"); automatic rollback is not built.
+  - Re-runs are safe: step 5 finds the tag and step 6 is skipped. Verified 2026-12-08.
+- **Timings, first run:** build+push 27 s, migrate 5 s, switch 13 s, smoke test 18 s (a cold start).
+- **Logs are public** (the repo is public; any logged-in GitHub user can read them).
+  - GitHub masks secrets by exact match only. So the smoke test's `curl` has no `-S`: the error text would show the bare host.
+  - The account ID is masked by the action.
+  - Never print the Lambda configuration.
+- **Records of each deploy.**
+  - GitHub creates a deployment record (repository sidebar → Deployments → `staging`).
+  - CloudTrail shows the `UpdateFunctionCode` call under the session name `ask-my-pdf-staging-deploy`.
+
+#### Both jobs
+
+- **Actions are pinned by full commit SHA**, with the release as a comment:
+  - `actions/checkout` v7.0.1 (`3d3c42e…`);
+  - `astral-sh/setup-uv` v10.4.0 (`1db35dd…`);
+  - `aws-actions/configure-aws-credentials` v6.3.2 (`dc15517…`).
+
+  A tag can be moved to other code; a SHA cannot (decision log, 2026-12-02). Updating is manual:
   - pick the release;
   - look up its commit with `git ls-remote --tags https://github.com/<owner>/<repo> <tag>` (if two lines are printed, the one ending in `^{}` is the commit);
   - replace the SHA and the comment.
-- **Not in CI**: building the Docker image, `manage.py check --deploy`, and anything against Neon or AWS. Those belong to CD (plan step D5).
 
 ### Tests
 
@@ -231,4 +303,4 @@ Optional: `DEBUG` (default `False`), `ALLOWED_HOSTS` (default `127.0.0.1`), `CSR
 
 ---
 
-*Last reviewed 2026-11-05 against `main` @ `8a93507`; the reranker parts against `448cea8` plus `docs/changelogs/2026-11-05-voyage-reranker-cleanup.md`; the database settings and Neon staging against `9d37456` plus `docs/changelogs/2026-11-06-neon-staging-database.md`; logging, the `Dockerfile` and the Lambda deployment against `e516b5c` plus `docs/changelogs/2026-11-10-lambda-staging-deployment.md` (the AWS setup was observed in the console and CLI output, not read from code); static files, WhiteNoise and the admin on Lambda against `fabad81` plus `docs/changelogs/2026-11-11-admin-static-files-whitenoise.md`; the gunicorn timeout against `3592fa9` plus `docs/changelogs/2026-11-23-gunicorn-timeout-lambda-freeze.md`, and its effect on Lambda against `docs/changelogs/2026-12-01-lambda-thaw-verified.md`; CI against `50ad5b5` plus `docs/changelogs/2026-12-02-ci-workflow.md`. Each section was verified by running it when that part was built; the commands and results are in `docs/changelogs/`. Not verified against real services: the ASGI buffering claim (read from `django/http/response.py`); that OpenAI `gpt-transcribe` accepts and uses the `keywords[]` fields; the real ElevenLabs out-of-credits error body; how well the LLM removes fillers in voice mode; a real `webm`/`mp4` browser recording; a live Voyage rerank call (the reranker was exercised with a mocked client only) and whether `RERANK_THRESHOLD = 0.5` suits its scores; on Lambda, a PDF upload, the 6 MB request limit, voice transcription, and how many environments the parallel static file requests of one admin page start.*
+*Last reviewed 2026-11-05 against `main` @ `8a93507`; the reranker parts against `448cea8` plus `docs/changelogs/2026-11-05-voyage-reranker-cleanup.md`; the database settings and Neon staging against `9d37456` plus `docs/changelogs/2026-11-06-neon-staging-database.md`; logging, the `Dockerfile` and the Lambda deployment against `e516b5c` plus `docs/changelogs/2026-11-10-lambda-staging-deployment.md` (the AWS setup was observed in the console and CLI output, not read from code); static files, WhiteNoise and the admin on Lambda against `fabad81` plus `docs/changelogs/2026-11-11-admin-static-files-whitenoise.md`; the gunicorn timeout against `3592fa9` plus `docs/changelogs/2026-11-23-gunicorn-timeout-lambda-freeze.md`, and its effect on Lambda against `docs/changelogs/2026-12-01-lambda-thaw-verified.md`; CI against `50ad5b5` plus `docs/changelogs/2026-12-02-ci-workflow.md`; CD, the ECR lifecycle rule and deploying by hand against `bd9f979` plus `docs/changelogs/2026-12-08-cd-staging.md` (the role, policy, lifecycle rule and GitHub environment were read back with the AWS CLI and GitHub's public API, not from code). Each section was verified by running it when that part was built; the commands and results are in `docs/changelogs/`. Not verified against real services: the ASGI buffering claim (read from `django/http/response.py`); that OpenAI `gpt-transcribe` accepts and uses the `keywords[]` fields; the real ElevenLabs out-of-credits error body; how well the LLM removes fillers in voice mode; a real `webm`/`mp4` browser recording; a live Voyage rerank call (the reranker was exercised with a mocked client only) and whether `RERANK_THRESHOLD = 0.5` suits its scores; on Lambda, a PDF upload, the 6 MB request limit, voice transcription, and how many environments the parallel static file requests of one admin page start; in CD, any failure path (a failing migrate or smoke test, a queued second deploy, AWS or the environment refusing another branch) and a deploy that applies a migration.*

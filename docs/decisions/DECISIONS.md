@@ -325,3 +325,87 @@ thoroughly: it resets the whole environment.
 - SQLite, or skipping `migrate`, in CI.
 - Real API keys or repository secrets in the CI job. CI calls no paid API.
 - CI and the Lambda image on different uv or Python versions.
+
+## 2026-12-08 — CD to staging: one workflow, an OIDC role locked to the `staging` environment
+
+- **Where the deploy runs.** Job `deploy-staging` in `.github/workflows/ci.yml`, with
+  `needs: checks`. It runs only on a push to `main`.
+- **How it gets into AWS.** GitHub OIDC → role `ask-my-pdf-staging-github-deploy`.
+  - The trust policy requires `sub = repo:jishnusaha/ask-my-pdf:environment:staging`.
+  - GitHub environment `staging` accepts only `main`.
+  - Each future environment gets its own role and its own `sub`.
+- **What GitHub holds.** Only what the deploy itself needs: six `staging` environment
+  secrets.
+- **What stays in the Lambda console.** The Lambda's settings and the app's secrets
+  (`SECRET_KEY`, pooled Neon credentials, API keys). The role has no
+  `lambda:UpdateFunctionConfiguration`.
+
+**Why:**
+- No long-lived AWS keys. The old `GithubUser` access key was deleted on 2026-12-06.
+- A token from a pull request or another branch has a different `sub`, so AWS refuses it.
+  Removing `environment:` from the job changes the `sub` too.
+- The repo is public. Fewer secrets in GitHub means less that a bad workflow change could
+  leak.
+
+**Rules out:**
+- IAM user access keys in GitHub secrets.
+- A trust policy on `ref:refs/heads/main` or with wildcards in `sub`.
+- One shared role for staging and production.
+- CD writing Lambda environment variables.
+- A separate CD workflow that repeats CI.
+- `url:` on the environment, which would publish the Function URL on the public
+  Deployments page.
+
+## 2026-12-08 — CD migrates inside the new image, after the push and before the switch
+
+The migrate step runs `docker run --rm ... "$IMAGE" python manage.py migrate`:
+- through Neon's **direct** host;
+- with the four database secrets in that step's `env` only;
+- with dummy `SECRET_KEY` and `OPENAI_API_KEY`, which Django's system checks need.
+
+**Why:**
+- It migrates with exactly the code and migration files that are about to go live, and
+  the runner needs no Python setup.
+- A failing migrate stops the job before the switch, so the old image keeps serving.
+- The pooler is PgBouncer in transaction mode, which is not meant for migrations.
+
+**Rules out:**
+- Switching first and migrating afterwards.
+- Migrating from the runner's checkout with uv.
+- Migrating inside the Lambda, either per request or at cold start (see plan D5).
+- `migrate --plan` as a separate step. Nobody reads it in an unattended run, and
+  `migrate` prints what it applies.
+
+This makes the expand/contract policy (plan section 8) mandatory. Old code runs against
+the new schema at least until the switch finishes.
+
+## 2026-12-08 — CD images, re-runs and rollback
+
+- **Tags.** The tag is the first 7 characters of `GITHUB_SHA`.
+- **Re-runs.** Before building, the job asks ECR for that tag:
+  - if it exists, the build is skipped and the image is reused;
+  - if it is missing (`ImageNotFoundException`), the image is built;
+  - any other error stops the job.
+- **Lifecycle rule.** Keep the 10 newest images, `tagStatus: any`.
+- **Trigger filter.** `paths-ignore: **.md, docs/**`, on `push` only.
+- **Queueing.** `concurrency: deploy-staging`, `cancel-in-progress: false`.
+- **Rollback.** Manual for now: deploy the previous image in the console or the CLI.
+  Automatic rollback is on the README plans list.
+
+**Why:**
+- ECR tags are immutable, so a re-run cannot push the same tag again. A rebuild would
+  not be byte-identical anyway.
+- Keeping 10 leaves several rollback targets. The old rule only expired untagged images;
+  the docs had called it "keep 2".
+- A required status check skipped by a path filter stays pending and blocks the PR. So
+  pull requests are never filtered.
+- Cancelling a running deploy could stop it in the middle of `migrate`.
+
+**Rules out:**
+- Mutable tags or `latest`.
+- Rebuilding on a re-run.
+- Building on an x86 runner under emulation. `ubuntu-24.04-arm` builds `arm64` natively.
+- Path filters on `pull_request`.
+- `cancel-in-progress: true`.
+- Automatic rollback before the manual path was practised. It was practised on
+  2026-12-08.

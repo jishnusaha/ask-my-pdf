@@ -130,7 +130,7 @@ ask-my-pdf/
 │   └── plan/
 │       ├── deployment/       # Neon + AWS Lambda deployment plan
 │       └── voice-mood/       # voice-mode plan (overview, backend, frontend)
-├── .github/workflows/ci.yml  # CI: lint, format, migration checks and tests on every push
+├── .github/workflows/ci.yml  # CI/CD: checks on every push and PR; deploys main to staging
 ├── Dockerfile                # AWS Lambda container image (Web Adapter + gunicorn)
 ├── .dockerignore             # keeps .env files and local caches out of the image
 ├── docker-compose.yml        # local PostgreSQL + pgvector
@@ -255,9 +255,13 @@ The API is at `http://127.0.0.1:9001/chats/api/` (`ALLOWED_HOSTS` defaults to `1
 
 ---
 
-## CI (GitHub Actions)
+## CI/CD (GitHub Actions)
 
-`.github/workflows/ci.yml` runs on every push to `main` and on every pull request. A fresh Ubuntu machine with an empty Postgres + pgvector database (`pgvector/pgvector:pg16`) runs these commands, in this order, and stops at the first failure:
+`.github/workflows/ci.yml` runs on every pull request and on every push to `main`. A push that only changes Markdown files (`**.md`) or `docs/` starts no run.
+
+### CI: the `checks` job
+
+A fresh Ubuntu machine with an empty Postgres + pgvector database (`pgvector/pgvector:pg16`) runs these commands, in this order, and stops at the first failure:
 
 ```bash
 uv sync --locked                                         # exact versions from uv.lock
@@ -273,13 +277,38 @@ Run the same commands locally before pushing to catch failures early. `migrate` 
 - **No real secrets.** CI sets dummy values for `SECRET_KEY`, the `POSTGRES_*` settings (pointing at its own throwaway database) and `OPENAI_API_KEY`. The OpenAI key is fake: Django only needs one to exist, because its startup checks import the views, which create the OpenAI clients. Nothing in CI calls a paid API.
 - **Same versions as the Lambda image:** uv `0.9.15` and Python `3.13`, as in the `Dockerfile`. When you change one, change the other.
 - **Actions are pinned by commit hash**, e.g. `actions/checkout@3d3c42e… # v7.0.1`. Tags like `v7` can be moved to different code, and a commit hash cannot. To update an action, find the release's commit with `git ls-remote --tags https://github.com/actions/checkout <tag>` and replace both the hash and the comment.
-- Results are in the repository's **Actions** tab. Click a run, then the `checks` job, to see every step's output.
+- Results are in the repository's **Actions** tab. Click a run, then a job, to see every step's output.
+
+### CD: the `deploy-staging` job
+
+After `checks` passes on a push to `main` (never on a pull request), a second job deploys to the staging Lambda. It runs on an ARM machine (`ubuntu-24.04-arm`), so the `arm64` image builds natively:
+
+1. **Logs in to AWS without stored keys.** GitHub gives the job a short-lived signed token (OIDC). AWS exchanges it for temporary credentials of the IAM role `ask-my-pdf-staging-github-deploy`.
+2. **Logs Docker in to ECR.**
+3. **Builds and pushes the image**, tagged with the commit's first 7 characters. If that tag is already in ECR (a re-run), the build is skipped and the existing image is used.
+4. **Runs `python manage.py migrate` inside the new image** against the Neon staging database's direct host. If it fails, the job stops and the old code keeps running.
+5. **Switches the Lambda to the new image** (`update-function-code`, then `wait function-updated`).
+6. **Smoke test:** `GET /chats/api/` must return 200. It only reads the database, so it costs no API credit.
+
+What keeps it locked down:
+- **Three checks before the job gets AWS access:**
+  - the job's `if:` (push to `main` only);
+  - the GitHub environment `staging` (only the `main` branch may use it);
+  - the role's trust policy (it accepts only tokens from this repository's `staging` environment).
+- **What the role may do:** push and pull the `ask-my-pdf` image and update the code of `ask-my-pdf-staging`. It cannot change the Lambda's settings, which stay in the Lambda console. It can read them, environment variables included, because waiting for the update needs `GetFunctionConfiguration`.
+- **Secrets on GitHub** (environment `staging`): the AWS account ID, the Neon direct host, database name, user and password, and the Function URL. The app's own secrets (secret key, API keys, pooled database credentials) live only in the Lambda's environment variables.
+- **One deploy at a time** (`concurrency`). A running deploy is never cancelled.
+- **The logs are public** (public repository). Secrets are masked, and no step prints the Lambda's configuration.
+
+Every deploy appears under **Deployments → staging** on the repository page. If a deploy turns out bad, roll back by hand (see [Deploy by hand (rollback)](#deploy-by-hand-rollback)). Automatic rollback is on the plans list.
+
+**Rule for migrations:** `migrate` runs while the old code is still live, so every migration must work with the code deployed before it. Add columns with `db_default=` or `null=True`, and remove or rename columns in two deploys. See section 8 of `docs/plan/deployment/neon-database-plan.md`.
 
 ---
 
 ## Deployment (AWS Lambda)
 
-Staging runs on AWS Lambda as a container image and uses the Neon staging database. Production (its own Neon project and Lambda) and automatic deployment (CD) are not set up yet, so deploys are manual; see `docs/plan/deployment/neon-database-plan.md`. CI is set up (see above).
+Staging runs on AWS Lambda as a container image and uses the Neon staging database. Every push to `main` that passes CI is deployed to it automatically (see [CI/CD](#cicd-github-actions) above). Production (its own Neon project and Lambda) is not set up yet; see `docs/plan/deployment/neon-database-plan.md`.
 
 ```
 Browser / frontend
@@ -312,11 +341,13 @@ curl -I http://127.0.0.1:9001/static/admin/css/base.css   # 200, Content-Type: t
 
 `--provenance=false` is required: Lambda rejects the extra attestation manifest that `buildx` adds by default.
 
-### Push and deploy
+### Deploy by hand (rollback)
 
-The image goes to a private ECR repository, `ask-my-pdf`. Tags are immutable, and the tag is the git commit (`git rev-parse --short HEAD`), so every new image needs a new commit. A lifecycle rule keeps the 2 newest images.
+CD normally does this. By hand you need it for a rollback, or when CD cannot run.
 
-Commit first: the tag comes from `HEAD`, so an image built from uncommitted changes would carry the previous commit's tag.
+The image goes to a private ECR repository, `ask-my-pdf`. Tags are immutable, and the tag is the git commit (`git rev-parse --short HEAD`), so every new image needs a new commit. A lifecycle rule keeps the 10 newest images.
+
+Commit first: the tag comes from `HEAD`, so an image built from uncommitted changes would carry the previous commit's tag. Don't push an image by hand for a commit that CD will deploy: CD finds the tag, skips its own build, and deploys your laptop's image, untracked files included.
 
 ```bash
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
@@ -332,10 +363,10 @@ aws lambda wait function-updated --function-name ask-my-pdf-staging --region us-
 ```
 
 - **Keep the `--query` on `update-function-code`.** Without it the command prints the whole function configuration, including every environment variable in plain text (secret key, database password, API keys).
-- `CodeSha256` in its output should be the image digest that `docker push` printed (`digest: sha256:...`). That match has not been checked yet. `wait function-updated` returns when the new image is live.
-- The lifecycle rule counts images, not deployments: deploy each image you push, or a second push can expire the image the Lambda is running.
+- `CodeSha256` in its output is the image digest that `docker push` printed (`digest: sha256:...`), without the `sha256:` prefix (checked 2026-12-08). `wait function-updated` returns when the new image is live.
+- The lifecycle rule counts images, not deployments: after 10 newer pushes, an image is deleted even if the Lambda still runs it.
 
-Rollback: run the same `update-function-code` with the previous tag, as long as it is still in ECR.
+Rollback: run the same `update-function-code` with the previous tag, as long as it is still in ECR. To find the previous good image, look under **Deployments → staging** on GitHub for the newest entry with an earlier commit than the bad one (a re-run adds a second entry for the same commit). A manual deploy is not recorded there, and the next push to `main` deploys over it.
 
 The Lambda console can deploy too: **Image → Deploy new image → Browse images**, pick the tag, keep the architecture `arm64`. The console stores the image by digest instead of by tag. To see which commit is live:
 
@@ -366,7 +397,7 @@ Environment variables are the same as in [Environment Variables](#environment-va
 - `DEBUG=False`;
 - `DJANGO_LOG_LEVEL=INFO`.
 
-The Lambda does not run migrations. Run them from your machine through Neon's direct host, as in the staging section above.
+The Lambda does not run migrations. CD runs them before each deploy, inside the new image, through Neon's direct host. To run them by hand, use your machine, as in the staging section above.
 
 ### What to expect
 
@@ -590,7 +621,9 @@ All three `GET` list endpoints are paginated (`limit`/`offset`, 20 per page by d
 - [x] Voice mode (speech-to-text with fallback, key-term hints, spoken-style answers)
 - [x] AWS Lambda deployment (staging)
 - [x] CI (GitHub Actions: lint, format, migration checks, tests)
-- [ ] CD (automatic deploys) and a production environment
+- [x] CD to staging (GitHub Actions: build, migrate, deploy, smoke test)
+- [ ] Production environment (its own Neon project, Lambda, and a deploy approval step)
+- [ ] Automatic rollback in CD: if the smoke test fails after a deploy, switch the Lambda back to the image that was live before it
 - [ ] Multi-PDF support per chat
 - [ ] User authentication
 - [ ] Export chat history
