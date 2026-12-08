@@ -1,0 +1,174 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      SECRET_KEY: ci-dummy-secret
+      POSTGRES_DB: ci
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      OPENAI_API_KEY: ci-dummy-not-a-real-key
+
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.9.15"
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Format
+        run: uv run ruff format --check .
+
+      - name: Missing migrations
+        run: uv run python manage.py makemigrations --check --dry-run
+
+      - name: Migrations from zero
+        run: uv run python manage.py migrate
+
+      - name: Tests
+        run: uv run python manage.py test
+  
+  deploy-staging:
+    
+    needs: checks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    environment: staging
+    
+    permissions:
+      contents: read
+      id-token: write
+    
+    concurrency:
+      group: deploy-staging
+      cancel-in-progress: false
+    
+    defaults:
+      run:
+        shell: bash
+    
+    env:
+      AWS_REGION: us-east-1
+      ECR_REPOSITORY: ask-my-pdf
+      LAMBDA_FUNCTION: ask-my-pdf-staging
+      REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+    
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/ask-my-pdf-staging-github-deploy
+          role-session-name: ask-my-pdf-staging-deploy
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Log in to ECR
+        run: aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+
+      - name: Set the image name
+        run: |
+          echo "TAG=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          echo "IMAGE=$REGISTRY/$ECR_REPOSITORY:${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Check if this image is already in ECR
+        id: image
+        run: |
+          if output=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$TAG" 2>&1); then
+            echo "Image $TAG is already in ECR, skipping the build"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif grep -q ImageNotFoundException <<< "$output"; then
+            echo "Image $TAG is not in ECR yet, building it"
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$output"
+            exit 1
+          fi
+
+      - name: Build and push the image
+        if: steps.image.outputs.exists == 'false'
+        run: |
+          docker buildx build --platform linux/arm64 --provenance=false -t "$IMAGE" .
+          docker push "$IMAGE"
+
+      - name: Run database migrations on Neon
+        env:
+          POSTGRES_HOST: ${{ secrets.NEON_DIRECT_HOST }}
+          POSTGRES_DB: ${{ secrets.NEON_DB_NAME }}
+          POSTGRES_USER: ${{ secrets.NEON_DB_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.NEON_DB_PASSWORD }}
+        run: |
+          docker run --rm \
+            -e POSTGRES_HOST -e POSTGRES_DB -e POSTGRES_USER -e POSTGRES_PASSWORD \
+            -e POSTGRES_PORT=5432 \
+            -e POSTGRES_SSLMODE=require \
+            -e POSTGRES_CHANNEL_BINDING=require \
+            -e SECRET_KEY=ci-dummy-not-used \
+            -e OPENAI_API_KEY=ci-dummy-not-used \
+            "$IMAGE" python manage.py migrate
+
+      - name: Switch the Lambda to the new image
+        run: |
+          aws lambda update-function-code \
+            --function-name "$LAMBDA_FUNCTION" \
+            --image-uri "$IMAGE" \
+            --query '{Status:LastUpdateStatus,CodeSha256:CodeSha256}'
+          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION"
+
+      - name: Smoke test
+        env:
+          STAGING_FUNCTION_URL: ${{ secrets.STAGING_FUNCTION_URL }}
+        run: |
+          status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "${STAGING_FUNCTION_URL%/}/chats/api/" || true)
+          echo "GET /chats/api/ -> $status"
+          [ "$status" = "200" ]
+
+
+
